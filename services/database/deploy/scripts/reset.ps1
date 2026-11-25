@@ -1,6 +1,6 @@
-# reset.ps1 — остановить стенд и (по желанию) снести каталоги данных.
+﻿# reset.ps1 — остановить стенд и (по желанию) снести каталоги данных.
 #
-#   .\reset.ps1            остановить оба кластера, данные сохранить
+#   .\reset.ps1            остановить ВСЕ кластеры (оба шарда), данные сохранить
 #   .\reset.ps1 -Stop      то же самое (явная форма)
 #   .\reset.ps1 -Wipe      остановить и удалить C:\pgstand (с подтверждением)
 #
@@ -8,16 +8,28 @@
 
 param(
     [switch]$Stop,
-    [switch]$Wipe
+    [switch]$Wipe,
+    [string]$PGBIN = ""
 )
 
 $ErrorActionPreference = "Stop"
 chcp 65001 | Out-Null
 
-$PGBIN = "C:\Program Files\PostgreSQL\16\bin"
-$ROOT  = "C:\pgstand"
+# ---------- где наш PostgreSQL ----------
+if (-not $PGBIN) { $PGBIN = $env:PGBIN }
+if (-not $PGBIN) { $PGBIN = "D:\Postgre\bin" }
+if (-not (Test-Path "$PGBIN\pg_ctl.exe")) {
+    Write-Host "Не найден pg_ctl в $PGBIN (укажи: .\reset.ps1 -PGBIN 'D:\Postgre\bin')" -ForegroundColor Red
+    exit 1
+}
 
-foreach ($dir in @("$ROOT\shard1", "$ROOT\shard1-replica")) {
+$ROOT = "C:\pgstand"
+
+# оба шарда: мастер + реплика
+foreach ($dir in @(
+    "$ROOT\shard1", "$ROOT\shard1-replica",
+    "$ROOT\shard2", "$ROOT\shard2-replica"
+)) {
     if (Test-Path "$dir\PG_VERSION") {
         Write-Host "Останавливаю $dir" -ForegroundColor Cyan
         & "$PGBIN\pg_ctl.exe" -D $dir -m fast stop 2>$null
