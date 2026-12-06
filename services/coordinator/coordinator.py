@@ -5,10 +5,16 @@
   * health-проверки мастера и реплики каждого шарда;
   * после N неудач подряд — promote реплики (pg_ctl promote);
   * инкремент epoch и печать карты маршрутов;
-  * перевод шарда в деградированный режим, если реплика пропала.
+  * перевод шарда в деградированный режим, если реплика пропала;
+  * HTTP-карта маршрутов: GET /v1/stand/status (JSON) — для API Gateway
+    и других устройств, которым недоступен файл stand_state.json.
 
 Запуск:
     python3 coordinator.py --config stand.json
+
+HTTP-карта:
+    порт берётся из stand.json ("http_port", по умолчанию 8090),
+    слушает 0.0.0.0 — доступна с других устройств стенда.
 """
 
 import argparse
@@ -16,11 +22,17 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 os.environ.setdefault("PGUSER", "postgres")
 
 def pg_bindir() -> str:
+    """Каталог бинарей PostgreSQL: PGBIN > pg_config > '.'."""
+    env = os.environ.get("PGBIN")
+    if env:
+        return env
     out = subprocess.run(["pg_config", "--bindir"], capture_output=True, text=True)
     return out.stdout.strip() or "."
 
@@ -34,15 +46,19 @@ def is_alive(port: int) -> bool:
     )
     return r.returncode == 0
 
-
 def is_in_recovery(port: int) -> bool:
     """True — узел в режиме реплики (только чтение), False — мастер."""
-    r = subprocess.run(
-        ["psql", "-h", "127.0.0.1", "-p", str(port), "-U", "postgres",
-         "-tAc", "select pg_is_in_recovery();"],
-        capture_output=True, text=True,
-    )
-    return r.stdout.strip() == "t"
+    try:
+        r = subprocess.run(
+            [os.path.join(pg_bindir(), "psql"), "-h", "127.0.0.1", "-p", str(port), "-U", "postgres",
+             "-tAc", "select pg_is_in_recovery();"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        return False
+    return r.returncode == 0 and r.stdout.strip() == "t"
 
 def node_role(port: int):
     """'f' — мастер, 't' — реплика, None — узел недоступен или запрос не прошёл.
@@ -67,11 +83,9 @@ def load_state(path: str) -> dict:
             return json.load(f)
     return {}
 
-
 def save_state(path: str, state: dict) -> None:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
-
 
 def degrade_mode(port: int, enable: bool) -> None:
     """Деградированный режим: писать, не дожидаясь реплики.
@@ -87,16 +101,16 @@ def degrade_mode(port: int, enable: bool) -> None:
         sql = ("alter system set synchronous_commit = 'remote_apply'; "
                "alter system set synchronous_standby_names = 'replica_1'; "
                "select pg_reload_conf();")
-    subprocess.run(["psql", "-h", "127.0.0.1", "-p", str(port), "-U", "postgres",
+    subprocess.run([os.path.join(pg_bindir(), "psql"), "-h", "127.0.0.1", "-p", str(port), "-U", "postgres",
                     "-c", sql], capture_output=True, text=True)
-
 
 def promote_dir(datadir: str) -> bool:
     """Promote по каталогу данных: после failover эффективная реплика
     может лежать в master_datadir — роли в конфиге инвертируются."""
     r = subprocess.run(
         [os.path.join(pg_bindir(), "pg_ctl"), "-D", datadir, "promote"],
-        capture_output=True, text=True,
+        capture_output=True,
+        text=True,
     )
     print(f"  pg_ctl promote -> {r.returncode}: {r.stdout.strip() or r.stderr.strip()}")
     return r.returncode == 0
@@ -115,7 +129,7 @@ def return_old_master(shard: dict, cfg: dict, m_port: int, r_port: int, r_dir: s
     Вывод — по мере выполнения; чтение пайпа идёт в фоновом потоке,
     основной цикл завершается вместе с процессом powershell, а не с EOF
     пайпа (иначе postgres, унаследовавший пайп, подвешивает координатора)."""
-    import queue, threading
+    import queue
     script = cfg.get("return_script")
     if not script or not r_dir or not os.path.isfile(script):
         print("  return_script/master_datadir не заданы — возврат вручную")
@@ -178,6 +192,68 @@ def return_old_master(shard: dict, cfg: dict, m_port: int, r_port: int, r_dir: s
     return proc.returncode == 0
 
 
+# ==========================================================================
+# HTTP-карта маршрутов: GET /v1/stand/status  (формат docs/api.md §2.6)
+#
+# API Gateway (и любое другое устройство) забирает карту по HTTP вместо
+# чтения stand_state.json с диска координатора. Обновляется раз в цикл
+# (check_interval), снимок отдаётся атомарно — без гонок с основным циклом.
+# ==========================================================================
+
+_MAP = {"json": '{"shards": []}'}
+
+
+def build_map(cfg: dict, state: dict) -> str:
+    """JSON карты в формате api.md §2.6 GET /v1/stand/status.
+
+    master/replica считаются по effective_roles: после failover (нечётный
+    epoch) действующий мастер — порт, который в конфиге назван репликой.
+    """
+    shards = []
+    for shard in cfg.get("shards", []):
+        name = shard["name"]
+        st = state.get(name, {})
+        epoch = int(st.get("epoch", 0))
+        m_port, r_port, _ = effective_roles(shard, epoch)
+        host = shard.get("host", "127.0.0.1")
+        shards.append({
+            "name": name,
+            "master": f"{host}:{m_port}",
+            "replica": f"{host}:{r_port}",
+            "epoch": epoch,
+            "degraded": bool(st.get("degraded", False)),
+            "migrating": None,   # окно переноса диапазона — этап 2
+        })
+    return json.dumps({"shards": shards}, ensure_ascii=False)
+
+
+class _MapHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path in ("/", "/v1/stand/status"):
+            body = _MAP["json"].encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_error(404)
+
+    def log_message(self, *args):
+        pass  # не засорять консоль координатора запросами опроса
+
+
+def start_map_server(port: int) -> None:
+    """Поднять HTTP-карту в фоновом потоке. Порт занят — работаем без карты."""
+    try:
+        httpd = HTTPServer(("0.0.0.0", port), _MapHandler)
+    except OSError as e:
+        print(f"HTTP-карта: порт {port} занят ({e}) — карта не публикуется")
+        return
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    print(f"HTTP-карта: http://0.0.0.0:{port}/v1/stand/status")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
@@ -191,6 +267,9 @@ def main() -> int:
         state.setdefault(shard["name"], {"epoch": 0, "failed_checks": 0, "degraded": False})
         state[shard["name"]].setdefault("return_last_try", 0.0)
         state[shard["name"]].setdefault("return_attempts", 0)
+
+    start_map_server(int(cfg.get("http_port", 8090)))
+    _MAP["json"] = build_map(cfg, state)
 
     print("координатор запущен, Ctrl-C для остановки")
     try:
@@ -206,9 +285,7 @@ def main() -> int:
                 master_alive = is_alive(m_port)
                 replica_alive = is_alive(r_port)
 
-                # 0. Возврат узла (4.4): старый мастер вернулся отдельным
-                #    мастером при активном epoch — это split-brain, чиним скриптом.
-                                # 0. Возврат узла (4.4): старый узел вернулся и ДОСТОВЕРНО
+                # 0. Возврат узла (4.4): старый узел вернулся и ДОСТОВЕРНО
                 #    мастер (node_role вернул 'f') при активном epoch.
                 #    Повтор каждые 30 с, максимум 10 попыток — после фейла
                 #    координатор не «замолкает навсегда», а ретраит.
@@ -271,6 +348,9 @@ def main() -> int:
                               f"epoch={st['epoch']} state={'degraded' if st['degraded'] else 'healthy'}")
 
                 save_state(cfg["state_file"], state)
+
+            # Снимок карты — раз в цикл (задержка обновления ≤ check_interval).
+            _MAP["json"] = build_map(cfg, state)
             time.sleep(cfg["check_interval"])
     except KeyboardInterrupt:
         save_state(cfg["state_file"], state)
