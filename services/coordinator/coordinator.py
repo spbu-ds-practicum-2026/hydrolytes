@@ -200,15 +200,44 @@ def return_old_master(shard: dict, cfg: dict, m_port: int, r_port: int, r_dir: s
 # (check_interval), снимок отдаётся атомарно — без гонок с основным циклом.
 # ==========================================================================
 
-_MAP = {"json": '{"shards": []}'}
+_MAP = {"json": '{"shards": [], "nodes": []}'}
 
 
-def build_map(cfg: dict, state: dict) -> str:
+def _load_migration(cfg: dict) -> dict:
+    """Состояние перераспределения из migrate.py (файл рядом со state)."""
+    path = cfg.get("migration_file")
+    if not path and cfg.get("state_file"):
+        path = cfg["state_file"] + ".migration.json"
+    if path and os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+
+def build_map(cfg: dict, state: dict, migration: dict = None) -> str:
     """JSON карты в формате api.md §2.6 GET /v1/stand/status.
 
     master/replica считаются по effective_roles: после failover (нечётный
     epoch) действующий мастер — порт, который в конфиге назван репликой.
+
+    Этап 2 (перераспределение):
+      * migrating — пока идёт freeze/копия/сверка: у шарда-источника
+        {"to": ..., "user_ids": [...], "status": ...}; после переключения
+        признак снят (ТР, шаг 5);
+      * nodes — состав кольца; новый шард входит в него после переключения.
     """
+    if migration is None:
+        migration = _load_migration(cfg)
+    status = migration.get("status")
+    active = status in ("frozen", "copying", "verifying")
+    names = [s["name"] for s in cfg.get("shards", [])]
+    nodes = list(names)
+    if status in ("switched", "done") and migration.get("target") not in nodes:
+        nodes.append(migration["target"])
+
     shards = []
     for shard in cfg.get("shards", []):
         name = shard["name"]
@@ -216,15 +245,22 @@ def build_map(cfg: dict, state: dict) -> str:
         epoch = int(st.get("epoch", 0))
         m_port, r_port, _ = effective_roles(shard, epoch)
         host = shard.get("host", "127.0.0.1")
+        migrating = None
+        if active:
+            ids = [m["user_id"] for m in migration.get("moves", [])
+                   if m.get("from") == name]
+            if ids:
+                migrating = {"to": migration.get("target"),
+                             "user_ids": ids, "status": status}
         shards.append({
             "name": name,
             "master": f"{host}:{m_port}",
             "replica": f"{host}:{r_port}",
             "epoch": epoch,
             "degraded": bool(st.get("degraded", False)),
-            "migrating": None,   # окно переноса диапазона — этап 2
+            "migrating": migrating,
         })
-    return json.dumps({"shards": shards}, ensure_ascii=False)
+    return json.dumps({"shards": shards, "nodes": nodes}, ensure_ascii=False)
 
 
 class _MapHandler(BaseHTTPRequestHandler):

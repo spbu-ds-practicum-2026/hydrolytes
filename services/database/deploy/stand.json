@@ -19,6 +19,13 @@
       "replica_port": 6434,
       "master_datadir": "C:/pgstand/shard2",
       "replica_datadir": "C:/pgstand/shard2-replica"
+    },
+    {
+      "name": "shard3",
+      "master_port": 7433,
+      "replica_port": 7434,
+      "master_datadir": "C:/pgstand/shard3",
+      "replica_datadir": "C:/pgstand/shard3-replica"
     }
   ]
 }

@@ -25,10 +25,11 @@ if (-not (Test-Path "$PGBIN\pg_ctl.exe")) {
 
 $ROOT = "C:\pgstand"
 
-# оба шарда: мастер + реплика
+# все шарды стенда: мастер + реплика (shard3 появляется с флагом -Shard3)
 foreach ($dir in @(
     "$ROOT\shard1", "$ROOT\shard1-replica",
-    "$ROOT\shard2", "$ROOT\shard2-replica"
+    "$ROOT\shard2", "$ROOT\shard2-replica",
+    "$ROOT\shard3", "$ROOT\shard3-replica"
 )) {
     if (Test-Path "$dir\PG_VERSION") {
         Write-Host "Останавливаю $dir" -ForegroundColor Cyan

@@ -11,7 +11,8 @@
 # Путь к PostgreSQL: -PGBIN 'D:\Postgre\bin' | переменная PGBIN | D:\Postgre\bin.
 
 param(
-    [string]$PGBIN = ""
+    [string]$PGBIN = "",
+    [switch]$Shard3
 )
 
 $ErrorActionPreference = "Stop"
@@ -35,6 +36,13 @@ $SHARDS = @(
     @{ Name = "shard2"; MasterPort = 6433; ReplicaPort = 6434;
        MasterDir = "$ROOT\shard2"; ReplicaDir = "$ROOT\shard2-replica"; Log = "shard2" }
 )
+
+# Третий шард для демонстрации перераспределения (ТР): .\build.ps1 -Shard3
+if ($Shard3) {
+    $SHARDS += @{ Name = "shard3"; MasterPort = 7433; ReplicaPort = 7434;
+                  MasterDir = "$ROOT\shard3"; ReplicaDir = "$ROOT\shard3-replica"; Log = "shard3" }
+    Write-Host "режим -Shard3: добавлен шард3 (7433/7434)" -ForegroundColor Cyan
+}
 
 $ANALYTICS_PORT = 5432
 $ANALYTICS_DB   = "analytics_dev"
@@ -88,10 +96,29 @@ function Build-Shard($s) {
     & "$PGBIN\pg_ctl.exe" -D $s.MasterDir -o "-p $mp" -l "$ROOT\$($s.Log).log" -w start
     Assert-Last "pg_ctl start $($s.Name)"
 
-    # ---------- 2. настройки репликации ----------
+    # ---------- 2. схема (один раз) — ДО включения синхронности! ----------
+    # Порядок критичен: synchronous_standby_names='replica_1' + remote_apply
+    # БЕЗ подключённой реплики заставляют каждый commit ждать вечно —
+    # первый CREATE TABLE завис бы. PGOPTIONS страхует и повторный запуск
+    # на уже сконфигурированном узле (напр. shard3 после неудачного прогона).
+    $hasTable = & "$PGBIN\psql.exe" -h localhost -p $mp -U postgres -d postgres `
+        -tAc "select to_regclass('operation_key');"
+    if (-not $hasTable) {
+        $schema = Join-Path $PSScriptRoot "..\..\schema.sql"
+        Write-Host "[3] накатываю services\database\schema.sql" -ForegroundColor Cyan
+        $env:PGOPTIONS = "-c synchronous_commit=local"
+        & "$PGBIN\psql.exe" -h localhost -p $mp -U postgres -d postgres -q `
+            -v ON_ERROR_STOP=1 -f (Resolve-Path $schema)
+        $env:PGOPTIONS = $null
+        Assert-Last "schema.sql ($($s.Name))"
+    } else {
+        Write-Host "[3] схема уже накатана — пропускаю" -ForegroundColor DarkGray
+    }
+
+    # ---------- 3. настройки репликации ----------
     # КАЖДАЯ команда отдельным -c: пачка в одном -c даёт
     # "ALTER SYSTEM cannot run inside a transaction block".
-    Write-Host "[3] alter system (каждая настройка отдельным -c)" -ForegroundColor Cyan
+    Write-Host "[4] alter system (каждая настройка отдельным -c)" -ForegroundColor Cyan
     foreach ($g in @(
         "alter system set wal_level = 'replica';",
         "alter system set max_wal_senders = 10;",
@@ -105,19 +132,6 @@ function Build-Shard($s) {
     # wal_level требует рестарта — после него перечитаем и sync-настройки
     & "$PGBIN\pg_ctl.exe" -D $s.MasterDir -o "-p $mp" -l "$ROOT\$($s.Log).log" -w restart
     Assert-Last "pg_ctl restart $($s.Name)"
-
-    # ---------- 3. схема (один раз) ----------
-    $hasTable = & "$PGBIN\psql.exe" -h localhost -p $mp -U postgres -d postgres `
-        -tAc "select to_regclass('operation_key');"
-    if (-not $hasTable) {
-        $schema = Join-Path $PSScriptRoot "..\..\schema.sql"
-        Write-Host "[4] накатываю services\database\schema.sql" -ForegroundColor Cyan
-        & "$PGBIN\psql.exe" -h localhost -p $mp -U postgres -d postgres -q `
-            -v ON_ERROR_STOP=1 -f (Resolve-Path $schema)
-        Assert-Last "schema.sql ($($s.Name))"
-    } else {
-        Write-Host "[4] схема уже накатана — пропускаю" -ForegroundColor DarkGray
-    }
 
     # ---------- 4. реплика ----------
     if (-not (Test-Path "$($s.ReplicaDir)\PG_VERSION")) {
