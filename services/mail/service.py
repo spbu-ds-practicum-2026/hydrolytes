@@ -1,164 +1,312 @@
-import json
+from __future__ import annotations
+
 import os
-from pathlib import Path
+from typing import Any
+
 from psycopg.types.json import Jsonb
-from .core import MailError, address, validate_text, inbound_id, new_id, utc, MAX_RAW
+
+from .core import (
+    MAX_RAW,
+    MailError,
+    address,
+    inbound_id,
+    load_users,
+    new_id,
+    utc,
+    validate_text,
+)
 from .routing import Router
 
-META = 'id,message_id,sender AS "from",recipient AS "to",subject,is_read,received_at'
+# Column names are the names from services/database/schema.sql.
+META = 'id,message_id,from_addr AS "from",to_addr AS "to",subject,is_read,received_at'
 
 
-def serial(row):
-    row = dict(row)
-    for key in ('received_at', 'deleted_at'):
-        if row.get(key) is not None:
-            row[key] = utc(row[key])
-    return row
+def serial(row: dict[str, Any]) -> dict[str, Any]:
+    result = dict(row)
+    for key in ("received_at", "deleted_at"):
+        if result.get(key) is not None:
+            result[key] = utc(result[key])
+    return result
 
 
-def lock_user(cur, user):
-    cur.execute('SELECT pg_advisory_xact_lock(%s)', (user,))
+def lock_user(cur, user_id: int) -> None:
+    cur.execute("SELECT pg_advisory_xact_lock(%s)", (user_id,))
 
 
-def insert_message(cur, user, folder, msg, read=False):
-    lock_user(cur, user)
-    cur.execute('''INSERT INTO message(id,user_id,folder,message_id,sender,recipient,subject,body,is_read,received_at)
-        SELECT coalesce(max(id),0)+1,%s,%s,%s,%s,%s,%s,%s,%s,
-               greatest(clock_timestamp(), coalesce(max(received_at)+interval '1 microsecond', '-infinity'::timestamptz))
-        FROM message WHERE user_id=%s
-        ON CONFLICT(user_id,folder,message_id) DO NOTHING RETURNING id''',
-        (user, folder, msg['message_id'], msg['sender'], msg['recipient'], msg['subject'], msg['body'], read, user))
-    inserted = cur.fetchone() is not None
-    if not inserted:
-        cur.execute('UPDATE message SET is_read=is_read WHERE user_id=%s AND folder=%s AND message_id=%s', (user,folder,msg['message_id']))
-    return inserted
+def insert_message(cur, owner_id: int, folder: str, msg: dict, read: bool = False) -> bool:
+    """Insert a mailbox row; PostgreSQL generates the identity id."""
+    cur.execute(
+        """INSERT INTO message
+               (message_id, owner_id, folder, from_addr, to_addr,
+                subject, body, is_read, received_at)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())
+           ON CONFLICT (owner_id, message_id) DO NOTHING
+           RETURNING id""",
+        (
+            msg["message_id"],
+            owner_id,
+            folder,
+            msg["sender"],
+            msg["recipient"],
+            msg["subject"],
+            msg["body"],
+            read,
+        ),
+    )
+    return cur.fetchone() is not None
 
 
-def event(cur, kind, user, msg, sender_user, recipient_user, at=None):
-    mid = msg['message_id']
-    eid = f'accepted:{mid}' if kind == 'accepted' else f'delivered:{mid}:{recipient_user}'
-    payload = {'eventId': eid, 'type': f'message.{kind}', 'message_id': mid,
-               'sender_user_id': sender_user, 'recipient_user_id': recipient_user,
-               'from': msg['sender'], 'to': msg['recipient'], 'subject': msg['subject'], 'at': at or utc()}
-    cur.execute('INSERT INTO outbox(event_id,user_id,payload) VALUES (%s,%s,%s) ON CONFLICT(event_id) DO NOTHING',
-                (eid, user, Jsonb(payload)))
+def event(
+    cur,
+    kind: str,
+    msg: dict,
+    sender_user_id: int | None,
+    recipient_user_id: int,
+    at: str | None = None,
+) -> None:
+    message_id = msg["message_id"]
+    event_id = (
+        f"accepted:{message_id}"
+        if kind == "accepted"
+        else f"delivered:{message_id}:{recipient_user_id}"
+    )
+    payload = {
+        "eventId": event_id,
+        "type": f"message.{kind}",
+        "message_id": message_id,
+        "sender_user_id": sender_user_id,
+        "recipient_user_id": recipient_user_id,
+        "from": msg["sender"],
+        "to": msg["recipient"],
+        "subject": msg["subject"],
+        "at": at or utc(),
+    }
+    cur.execute(
+        """INSERT INTO outbox (event_id, event_type, payload)
+           VALUES (%s, %s, %s)
+           ON CONFLICT (event_id) DO NOTHING""",
+        (event_id, f"message.{kind}", Jsonb(payload)),
+    )
 
 
-def deliver(cur, msg, sender_user, recipient_user):
-    inserted = insert_message(cur, recipient_user, 'inbox', msg)
+def deliver(cur, msg: dict, sender_user_id: int | None, recipient_user_id: int) -> bool:
+    inserted = insert_message(cur, recipient_user_id, "inbox", msg)
     if inserted:
-        event(cur, 'delivered', recipient_user, msg, sender_user, recipient_user)
+        event(cur, "delivered", msg, sender_user_id, recipient_user_id)
     return inserted
 
 
 class Mail:
-    def __init__(self, router=None, users=None):
+    def __init__(self, router: Router | None = None, users: dict[int, str] | None = None):
         self.router = router or Router()
-        self.users = users if users is not None else {int(k): v for k,v in json.loads(Path(os.getenv('USERS_FILE','config/users.json')).read_text(encoding='utf-8')).items()}
-        self.by_address = {v.lower(): k for k,v in self.users.items()}
+        self.users = users if users is not None else load_users()
+        self.by_address = {email.lower(): user_id for user_id, email in self.users.items()}
 
-    def user(self, value):
+    def user(self, value: Any) -> int:
         try:
-            user = int(value)
+            user_id = int(value)
         except (ValueError, TypeError):
-            raise MailError('UNAUTHORIZED') from None
-        if user not in self.users:
-            raise MailError('UNAUTHORIZED')
-        return user
+            raise MailError("UNAUTHORIZED") from None
+        if user_id not in self.users:
+            raise MailError("UNAUTHORIZED")
+        return user_id
 
-    def recipient(self, value):
-        value = address(value, local=True)
-        if value not in self.by_address:
-            raise MailError('VALIDATION', 'Получатель не существует')
-        return value, self.by_address[value]
+    def recipient(self, value: Any) -> tuple[str, int]:
+        email = address(value, local=True)
+        if email not in self.by_address:
+            raise MailError("VALIDATION", "Получатель не существует")
+        return email, self.by_address[email]
 
-    def send(self, user, key, data):
-        if not key or not key.strip() or len(key) > 512 or '\x00' in key:
-            raise MailError('VALIDATION', 'Нужен Idempotency-Key (до 512 символов)')
-        route = self.router.route(user, True)
-        with self.router.tx(route, (user,), write=False) as cur:
-            cur.execute('SELECT result FROM operation_key WHERE user_id=%s AND key=%s', (user,key))
+    def send(self, user_id: int, key: str | None, data: Any) -> tuple[int, dict]:
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or len(key) > 512
+            or "\x00" in key
+        ):
+            raise MailError("VALIDATION", "Нужен Idempotency-Key (до 512 символов)")
+        if not isinstance(data, dict):
+            raise MailError("VALIDATION")
+
+        route = self.router.route(user_id, write=True)
+
+        # Fast idempotency lookup. The advisory lock and second lookup below
+        # close the race between two concurrent requests with the same key.
+        with self.router.tx(route, (user_id,), write=False) as cur:
+            cur.execute(
+                "SELECT result FROM operation_key WHERE user_id=%s AND key=%s",
+                (user_id, key),
+            )
             previous = cur.fetchone()
         if previous:
-            with self.router.tx(route, (user,)) as cur:
-                cur.execute('UPDATE operation_key SET result=result WHERE user_id=%s AND key=%s RETURNING result', (user,key))
+            with self.router.tx(route, (user_id,), write=True) as cur:
+                cur.execute(
+                    """UPDATE operation_key SET result=result
+                       WHERE user_id=%s AND key=%s RETURNING result""",
+                    (user_id, key),
+                )
                 row = cur.fetchone()
-                if not row:
-                    raise MailError('UNAVAILABLE')
-                return 200, row['result']
-        if not isinstance(data, dict):
-            raise MailError('VALIDATION')
-        to, recipient = self.recipient(data.get('to'))
-        subject, body = data.get('subject', ''), data.get('body')
+                if row is None:
+                    raise MailError("UNAVAILABLE")
+                return 200, row["result"]
+
+        to_addr, recipient_user_id = self.recipient(data.get("to"))
+        subject = data.get("subject", "")
+        body = data.get("body")
         validate_text(subject, body)
+
         try:
-            target = self.router.route(recipient)
+            target = self.router.route(recipient_user_id, write=False)
             immediate = target.name == route.name and not target.migrating
         except MailError as exc:
             if exc.code != "UNAVAILABLE":
                 raise
             immediate = False
-        participants = (user, recipient) if immediate else (user,)
-        with self.router.tx(route, participants) as cur:
-            for u in sorted(set(participants)):
-                lock_user(cur, u)
-            cur.execute('SELECT result FROM operation_key WHERE user_id=%s AND key=%s', (user,key))
+
+        participants = (user_id, recipient_user_id) if immediate else (user_id,)
+        with self.router.tx(route, participants, write=True) as cur:
+            for participant in sorted(set(participants)):
+                lock_user(cur, participant)
+
+            cur.execute(
+                "SELECT result FROM operation_key WHERE user_id=%s AND key=%s",
+                (user_id, key),
+            )
             saved = cur.fetchone()
             if saved:
-                cur.execute('UPDATE operation_key SET result=result WHERE user_id=%s AND key=%s', (user,key))
-                return 200, saved['result']
-            msg = dict(message_id=new_id(), sender=self.users[user], recipient=to, subject=subject, body=body)
-            result = dict(message_id=msg['message_id'], status='accepted', operation_key=key, accepted_at=utc())
-            insert_message(cur, user, 'sent', msg, True)
-            cur.execute('''INSERT INTO delivery_job(id,user_id,recipient_user_id,message_id,sender,recipient,subject,body,status)
-                SELECT coalesce(max(id),0)+1,%s,%s,%s,%s,%s,%s,%s,%s FROM delivery_job WHERE user_id=%s''',
-                (user,recipient,msg['message_id'],msg['sender'],to,subject,body,'done' if immediate else 'pending',user))
-            event(cur,'accepted',user,msg,user,recipient,result['accepted_at'])
+                cur.execute(
+                    "UPDATE operation_key SET result=result WHERE user_id=%s AND key=%s",
+                    (user_id, key),
+                )
+                return 200, saved["result"]
+
+            msg = {
+                "message_id": new_id(),
+                "sender": self.users[user_id],
+                "recipient": to_addr,
+                "subject": subject,
+                "body": body,
+            }
+            result = {
+                "message_id": msg["message_id"],
+                "status": "accepted",
+                "operation_key": key,
+                "accepted_at": utc(),
+            }
+
+            insert_message(cur, user_id, "sent", msg, read=True)
+            cur.execute(
+                """INSERT INTO delivery_job
+                       (message_id, sender_user_id, recipient_user_id, status)
+                   VALUES (%s, %s, %s, %s)""",
+                (
+                    msg["message_id"],
+                    user_id,
+                    recipient_user_id,
+                    "done" if immediate else "pending",
+                ),
+            )
+            event(cur, "accepted", msg, user_id, recipient_user_id, result["accepted_at"])
+
             if immediate:
-                deliver(cur,msg,user,recipient)
-            cur.execute('INSERT INTO operation_key(user_id,key,result) VALUES (%s,%s,%s)', (user,key,Jsonb(result)))
-        return 202,result
+                deliver(cur, msg, user_id, recipient_user_id)
 
-    def inbound(self, data):
+            cur.execute(
+                "INSERT INTO operation_key (user_id, key, result) VALUES (%s, %s, %s)",
+                (user_id, key, Jsonb(result)),
+            )
+
+        return 202, result
+
+    def inbound(self, data: Any) -> tuple[int, dict]:
         if not isinstance(data, dict):
-            raise MailError('VALIDATION')
-        sender = address(data.get('from'))
-        to, user = self.recipient(data.get('to'))
-        subject, body = data.get('subject',''), data.get('body')
-        validate_text(subject,body)
-        size = data.get('raw_size')
-        if type(size) is not int or not 0 < size <= MAX_RAW:
-            raise MailError('VALIDATION', 'Некорректный размер SMTP-сообщения')
-        mid = inbound_id(data.get('message_id'),sender,to,subject,body)
-        msg = dict(message_id=mid,sender=sender,recipient=to,subject=subject,body=body)
-        with self.router.tx(self.router.route(user, True), (user,)) as cur:
-            inserted = deliver(cur,msg,self.by_address.get(sender),user)
-        return (200 if inserted else 409), {'message_id':mid,'status':'stored' if inserted else 'duplicate'}
+            raise MailError("VALIDATION")
+        sender = address(data.get("from"))
+        to_addr, recipient_user_id = self.recipient(data.get("to"))
+        subject = data.get("subject", "")
+        body = data.get("body")
+        validate_text(subject, body)
 
-    def folder(self,user,folder,limit,before):
-        if folder not in ('inbox','sent') or not 1 <= limit <= 200:
-            raise MailError('VALIDATION')
-        with self.router.tx(self.router.route(user), (user,), write=False) as cur:
-            cur.execute('SELECT count(*) AS n FROM message WHERE user_id=%s AND folder=%s AND deleted_at IS NULL',(user,folder))
-            count = cur.fetchone()['n']
-            cur.execute(f'''SELECT {META} FROM message WHERE user_id=%s AND folder=%s AND deleted_at IS NULL
-                AND (%s::timestamptz IS NULL OR received_at < %s) ORDER BY received_at DESC LIMIT %s''',
-                (user,folder,before,before,limit+1))
-            rows = [serial(r) for r in cur.fetchall()]
-        return {'folder':folder,'count':count,'messages':rows[:limit], 'next_before':rows[limit-1]['received_at'] if len(rows)>limit else None}
+        raw_size = data.get("raw_size")
+        if type(raw_size) is not int or not 0 < raw_size <= MAX_RAW:
+            raise MailError("VALIDATION", "Некорректный размер SMTP-сообщения")
 
-    def open(self,user,id):
-        with self.router.tx(self.router.route(user, True), (user,)) as cur:
-            cur.execute(f'UPDATE message SET is_read=true WHERE user_id=%s AND id=%s AND deleted_at IS NULL RETURNING {META},body',(user,id))
+        message_id = inbound_id(data.get("message_id"), sender, to_addr, subject, body)
+        msg = {
+            "message_id": message_id,
+            "sender": sender,
+            "recipient": to_addr,
+            "subject": subject,
+            "body": body,
+        }
+        route = self.router.route(recipient_user_id, write=True)
+        with self.router.tx(route, (recipient_user_id,), write=True) as cur:
+            inserted = deliver(cur, msg, self.by_address.get(sender), recipient_user_id)
+
+        return (
+            (200 if inserted else 409),
+            {
+                "message_id": message_id,
+                "status": "stored" if inserted else "duplicate",
+            },
+        )
+
+    def folder(self, user_id: int, folder: str, limit: int, before):
+        if folder not in ("inbox", "sent") or not 1 <= limit <= 200:
+            raise MailError("VALIDATION")
+        route = self.router.route(user_id, write=False)
+        with self.router.tx(route, (user_id,), write=False) as cur:
+            cur.execute(
+                """SELECT count(*) AS n FROM message
+                   WHERE owner_id=%s AND folder=%s AND deleted_at IS NULL""",
+                (user_id, folder),
+            )
+            count = cur.fetchone()["n"]
+            cur.execute(
+                f"""SELECT {META} FROM message
+                    WHERE owner_id=%s AND folder=%s AND deleted_at IS NULL
+                      AND (%s::timestamptz IS NULL OR received_at < %s)
+                    ORDER BY received_at DESC LIMIT %s""",
+                (user_id, folder, before, before, limit + 1),
+            )
+            rows = [serial(row) for row in cur.fetchall()]
+
+        return {
+            "folder": folder,
+            "count": count,
+            "messages": rows[:limit],
+            "next_before": rows[limit - 1]["received_at"] if len(rows) > limit else None,
+        }
+
+    def open(self, user_id: int, message_row_id: int) -> dict:
+        route = self.router.route(user_id, write=True)
+        with self.router.tx(route, (user_id,), write=True) as cur:
+            cur.execute(
+                f"""UPDATE message SET is_read=true
+                    WHERE owner_id=%s AND id=%s AND deleted_at IS NULL
+                    RETURNING {META}, body""",
+                (user_id, message_row_id),
+            )
             row = cur.fetchone()
-            if not row:
-                raise MailError('NOT_FOUND')
+            if row is None:
+                raise MailError("NOT_FOUND")
             return serial(row)
 
-    def delete(self,user,id):
-        with self.router.tx(self.router.route(user, True), (user,)) as cur:
-            cur.execute('UPDATE message SET deleted_at=coalesce(deleted_at,clock_timestamp()) WHERE user_id=%s AND id=%s RETURNING deleted_at',(user,id))
+    def delete(self, user_id: int, message_row_id: int) -> dict:
+        route = self.router.route(user_id, write=True)
+        with self.router.tx(route, (user_id,), write=True) as cur:
+            cur.execute(
+                """UPDATE message
+                   SET deleted_at=coalesce(deleted_at, clock_timestamp())
+                   WHERE owner_id=%s AND id=%s
+                   RETURNING deleted_at""",
+                (user_id, message_row_id),
+            )
             row = cur.fetchone()
-            if not row:
-                raise MailError('NOT_FOUND')
-            return {'id':id,'status':'deleted','deleted_at':utc(row['deleted_at'])}
+            if row is None:
+                raise MailError("NOT_FOUND")
+            return {
+                "id": message_row_id,
+                "status": "deleted",
+                "deleted_at": utc(row["deleted_at"]),
+            }
