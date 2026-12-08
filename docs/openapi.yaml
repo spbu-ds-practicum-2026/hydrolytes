@@ -1,0 +1,792 @@
+# Контракт API проекта Hydrolytes — машиночитаемая версия (OpenAPI 3.0.3).
+# Сгенерировано из docs/api.md (v1, 2026-10-25).
+#
+# ПРАВИЛО ИЗМЕНЕНИЯ (api.md §5): источник истины — docs/api.md.
+# Любое изменение контракта = сначала PR в docs/api.md, потом правка этого файла.
+# Версия 3.0.3 выбрана намеренно: /openapi.json у FastAPI-сервисов тоже 3.0.x —
+# будущая сверка «контракт ↔ код» делается попарно без оговорок о версии.
+openapi: 3.0.3
+info:
+  title: Hydrolytes — Контракт API
+  description: |
+    Контракт Web Client ⇄ API Gateway ⇄ Mail / Analytics.
+
+    Машиночитаемая версия документа docs/api.md. При расхождении
+    правится сначала docs/api.md (он — источник истины для B и C).
+
+    Общие правила (api.md §1):
+    - Формат — application/json; charset=utf-8.
+    - Авторизация на стенде — заголовок X-User-Id (число). Настоящей
+      аутентификации в объёме проекта нет (ограничение ТР).
+    - Идемпотентность — заголовок Idempotency-Key, обязателен для
+      POST /v1/messages (api.md §3).
+    - Время — ISO 8601 с зоной (2026-11-15T10:20:30Z).
+    - Идентификаторы: message_id — строка (заголовок письма),
+      id — число (локальный ключ строки в БД).
+    - Пагинация — ?limit=50&before=<received_at>, курсорная, без offset.
+    - Каждый ответ содержит заголовок X-Trace-Id (по нему ищутся логи).
+    - Формат ошибки единый — схема Error (коды см. словарь api.md §1).
+  version: '1.1.0'
+externalDocs:
+  description: Полное описание контракта, словарь ошибок, примеры curl (docs/api.md)
+  url: https://github.com/spbu-ds-practicum-2026/hydrolytes/blob/feature/db/docs/api.md
+servers:
+  - url: http://localhost:8080
+    description: API Gateway (стенд). Прямые инстансы Mail — 8081/8082.
+security:
+  - XUserId: []
+tags:
+  - name: messages
+    description: Отправка, чтение и удаление писем
+  - name: delivery
+    description: История доставки (события Analytics)
+  - name: service
+    description: Служебные эндпоинты стенда
+  - name: internal
+    description: Внутренние эндпоинты, не для Web Client
+paths:
+  /v1/messages:
+    post:
+      tags: [messages]
+      summary: Отправить письмо
+      description: |
+        Письмо принимается в доставку (202), а не доставляется сразу.
+        Повтор с тем же Idempotency-Key возвращает 200 и сохранённый
+        результат первой операции — новое письмо не создаётся (§3).
+        operation_key в ответе — это тот же Idempotency-Key,
+        продублированный для наглядности.
+      operationId: sendMessage
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendMessageRequest'
+            example:
+              to: bob@mail.example
+              subject: Привет
+              body: Текст письма
+      responses:
+        '202':
+          description: Новая операция принята в доставку
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/XTraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SendMessageResponse'
+              example:
+                message_id: '<20261115102030.1.mail.example>'
+                status: accepted
+                operation_key: 11111111-1111-1111-1111-111111111111
+                accepted_at: '2026-11-15T10:20:30Z'
+        '200':
+          description: Повтор того же Idempotency-Key — вернули сохранённый результат, второго письма нет
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/XTraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SendMessageResponse'
+        '400':
+          $ref: '#/components/responses/Validation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/MigratingOrUnavailable'
+  /v1/folders/{folder}:
+    get:
+      tags: [messages]
+      summary: Список писем в папке
+      description: |
+        Только метаданные, тело письма в список не входит.
+        next_before = null, если писем больше нет (курсор для следующей страницы).
+      operationId: listFolder
+      parameters:
+        - $ref: '#/components/parameters/Folder'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Before'
+      responses:
+        '200':
+          description: Страница списка писем
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/XTraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FolderResponse'
+              example:
+                folder: inbox
+                count: 12
+                messages:
+                  - id: 1042
+                    message_id: '<20261115102030.1.mail.example>'
+                    from: alice@mail.example
+                    to: bob@mail.example
+                    subject: Привет
+                    is_read: false
+                    received_at: '2026-11-15T10:20:30Z'
+                next_before: '2026-11-14T18:02:11Z'
+        '400':
+          $ref: '#/components/responses/Validation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/MigratingOrUnavailable'
+  /v1/messages/{id}:
+    get:
+      tags: [messages]
+      summary: Открыть письмо
+      description: |
+        Побочный эффект — письмо помечается прочитанным (is_read = true).
+        Это изменяющая операция, при MIGRATING вернётся 503.
+        Письмо другого пользователя → 404 (не 403: не подтверждаем
+        существование чужих писем).
+      operationId: readMessage
+      parameters:
+        - $ref: '#/components/parameters/MessageIdPath'
+      responses:
+        '200':
+          description: Письмо с телом, помечено прочитанным
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/XTraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageFull'
+              example:
+                id: 1042
+                message_id: '<20261115102030.1.mail.example>'
+                from: alice@mail.example
+                to: bob@mail.example
+                subject: Привет
+                body: Текст письма
+                is_read: true
+                received_at: '2026-11-15T10:20:30Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: |
+            NOT_FOUND — письма нет, в том числе уже удалено или
+            принадлежащего другому пользователю.
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/XTraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: NOT_FOUND
+                  message: Письмо не найдено
+        '503':
+          $ref: '#/components/responses/MigratingOrUnavailable'
+    delete:
+      tags: [messages]
+      summary: Удалить письмо
+      description: |
+        Удаление безвозвратное (правило ТР), но идемпотентное:
+        повторный DELETE того же письма возвращает 200 с тем же телом,
+        а не 404 (DoD — «повторная команда удаления возвращает прежний
+        результат»). Сервер помнит deleted_at, а не выкидывает строку.
+      operationId: deleteMessage
+      parameters:
+        - $ref: '#/components/parameters/MessageIdPath'
+      responses:
+        '200':
+          description: Удалено (и при повторе — тоже 200 с тем же телом)
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/XTraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeletedMessage'
+              example:
+                id: 1042
+                status: deleted
+                deleted_at: '2026-11-15T12:00:00Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: NOT_FOUND — письма нет (нет строки, включая чужие)
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/XTraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/MigratingOrUnavailable'
+  /v1/delivery-history:
+    get:
+      tags: [delivery]
+      summary: История доставки
+      description: |
+        statuses строится из событий Analytics — message.accepted даёт
+        accepted, message.delivered даёт delivered. Сортировка по
+        accepted.at по убыванию. Письма без единого события в выдачу
+        не попадают. updating = true — брокер отстаёт или недоступен,
+        интерфейс показывает «данные обновляется»; клиент это ошибкой
+        не считает. recorded_in_history — событие учтено Analytics.
+      operationId: getDeliveryHistory
+      responses:
+        '200':
+          description: История доставки по отправленным письмам
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/XTraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeliveryHistory'
+              example:
+                items:
+                  - message_id: '<20261115102030.1.mail.example>'
+                    subject: Привет
+                    to: bob@mail.example
+                    statuses:
+                      - code: accepted
+                        label: принято в доставку
+                        at: '2026-11-15T10:20:30Z'
+                      - code: delivered
+                        label: доставлено получателю
+                        at: '2026-11-15T10:20:31Z'
+                    recorded_in_history: true
+                updating: false
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/MigratingOrUnavailable'
+  /health:
+    get:
+      tags: [service]
+      summary: Проверка живости
+      description: |
+        {"status":"ok"} — используется для переключения инстансов Mail
+        (балансировка) и проверок (api.md §2.6).
+      operationId: getHealth
+      security: []
+      responses:
+        '200':
+          description: Инстанс жив
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+              example:
+                status: ok
+  /v1/stand/status:
+    get:
+      tags: [service]
+      summary: Карта маршрутов от координатора
+      description: |
+        Карта маршрутов — шарды, epoch, degraded, migrating (api.md §2.6).
+        Только для стенда, в интерфейс пользователя не выводится
+        (кроме индикатора деградации). Понадобится A (отладка) и D (демо).
+        master/replica — действующие роли по epoch (чётный epoch —
+        master_port, нечётный — replica_port).
+      operationId: getStandStatus
+      security: []
+      responses:
+        '200':
+          description: Текущая карта маршрутов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandStatus'
+              example:
+                shards:
+                  - name: shard1
+                    master: 127.0.0.1:5434
+                    replica: 127.0.0.1:5433
+                    epoch: 7
+                    degraded: false
+                    migrating: null
+                  - name: shard2
+                    master: 127.0.0.1:6433
+                    replica: 127.0.0.1:6434
+                    epoch: 0
+                    degraded: false
+                    migrating:
+                      to: shard3
+                      user_ids: [15, 30]
+                      status: copying
+                nodes: [shard1, shard2]
+  /internal/v1/inbound:
+    post:
+      tags: [internal]
+      summary: Внутренний контракт SMTP Gateway → Mail
+      description: |
+        Не часть публичного API, но граница между B и остальными (api.md §4).
+        Ответы для SMTP Gateway — 200 → 250 OK, 409 (дубликат по
+        Message-ID) → тоже 250 OK, 503 UNAVAILABLE → 451 Try again later
+        (не 250). 250 OK отдаётся только после того, как Mail сохранил
+        письмо, иначе письмо теряется при отказе.
+      operationId: inboundMessage
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InboundRequest'
+            example:
+              from: alice@foreign.example
+              to: bob@mail.example
+              subject: Привет
+              body: Текст письма
+              message_id: '<20261115102030.1.mail.example>'
+              raw_size: 1234
+      responses:
+        '200':
+          description: Письмо сохранено → шлюз отвечает клиенту 250 OK
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/XTraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InboundResponse'
+              example:
+                message_id: '<20261115102030.1.mail.example>'
+                status: stored
+        '409':
+          description: Дубликат по Message-ID в ящике → тоже 250 OK (повтор не ошибка)
+          headers:
+            X-Trace-Id:
+              $ref: '#/components/headers/XTraceId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InboundResponse'
+              example:
+                message_id: '<20261115102030.1.mail.example>'
+                status: duplicate
+        '400':
+          description: |
+            VALIDATION — некорректные адреса/тема/тело/raw_size.
+            Шлюз в этом случае отвечает SMTP-клиенту 550.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: |
+            UNAVAILABLE — Mail не смог сохранить письмо.
+            Шлюз отвечает 451 Try again later, но не 250.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: UNAVAILABLE
+                  message: Временно недоступно
+                  retry_after_ms: 5000
+components:
+  securitySchemes:
+    XUserId:
+      type: apiKey
+      in: header
+      name: X-User-Id
+      description: |
+        Какой пользователь действует (число). Настоящей аутентификации
+        в объёме проекта нет — зафиксировано в ограничениях ТР.
+        Неизвестное или отсутствующее значение → 401 UNAUTHORIZED.
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        Обязателен для POST /v1/messages. Ключ уникален в пределах
+        пользователя (primary key (user_id, key)). Клиент генерирует
+        новый UUID v4 на каждую новую отправку и переиспользует его
+        при ретрае (api.md §3).
+      schema:
+        type: string
+        maxLength: 512
+    Folder:
+      name: folder
+      in: path
+      required: true
+      description: Папка
+      schema:
+        type: string
+        enum: [inbox, sent]
+    Limit:
+      name: limit
+      in: query
+      description: Размер страницы, по умолчанию 50, максимум 200
+      schema:
+        type: integer
+        default: 50
+        minimum: 1
+        maximum: 200
+    Before:
+      name: before
+      in: query
+      description: |
+        Курсор — received_at последнего показанного письма.
+        Значение берётся из next_before предыдущей страницы.
+      schema:
+        type: string
+        format: date-time
+    MessageIdPath:
+      name: id
+      in: path
+      required: true
+      description: Локальный ключ строки в БД (число, не message_id)
+      schema:
+        type: integer
+        minimum: 1
+  headers:
+    XTraceId:
+      description: Идентификатор запроса — по нему ищутся логи
+      schema:
+        type: string
+  responses:
+    Validation:
+      description: |
+        VALIDATION (400) — некорректный запрос: нет to, адрес не из
+        домена mail.example, пустое тело, превышен размер, нет
+        Idempotency-Key. Не повторять — клиенту показать текст ошибки.
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/XTraceId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: VALIDATION
+              message: Некорректный запрос
+    Unauthorized:
+      description: |
+        UNAUTHORIZED (401) — нет или неизвестен X-User-Id.
+        Клиенту — показать форму входа.
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/XTraceId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: UNAUTHORIZED
+              message: Неизвестный пользователь
+    MigratingOrUnavailable:
+      description: |
+        503 — шард недоступен или его диапазон переносится.
+        MIGRATING — повтор через retry_after_ms (2000), до 30 с;
+        изменяющие операции отклоняются, чтение продолжает работать.
+        UNAVAILABLE — повтор через retry_after_ms (5000), показать
+        «временно недоступно». Код различается полем error.code.
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/XTraceId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: MIGRATING
+              message: Раздел обновляется, повторите через несколько секунд
+              retry_after_ms: 2000
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      description: Единый формат ошибки для всех эндпоинтов (api.md §1)
+      properties:
+        error:
+          $ref: '#/components/schemas/ErrorDetail'
+    ErrorDetail:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - MIGRATING
+            - UNAVAILABLE
+            - NOT_FOUND
+            - VALIDATION
+            - UNAUTHORIZED
+            - INTERNAL
+          description: |
+            Словарь кодов — api.md §1. MIGRATING/UNAVAILABLE — 503,
+            NOT_FOUND — 404, VALIDATION — 400, UNAUTHORIZED — 401,
+            INTERNAL — 500 (лог с trace_id).
+        message:
+          type: string
+          description: Текст для показа пользователю
+        retry_after_ms:
+          type: integer
+          description: |
+            Есть у MIGRATING (2000) и UNAVAILABLE (5000) —
+            через сколько мс повторять запрос.
+    SendMessageRequest:
+      type: object
+      required: [to, body]
+      properties:
+        to:
+          type: string
+          format: email
+          pattern: '.+@mail\.example$'
+          description: Получатель, только домен mail.example
+        subject:
+          type: string
+          default: ''
+          maxLength: 8192
+          description: Тема, пустая допустима; без \r, \n и \0
+        body:
+          type: string
+          minLength: 1
+          maxLength: 1048576
+          description: Тело, непустое и не больше 1 МБ, без \0
+    SendMessageResponse:
+      type: object
+      required: [message_id, status, operation_key, accepted_at]
+      properties:
+        message_id:
+          type: string
+          description: Заголовок письма в угловых скобках
+          example: <20261115102030.1.mail.example>
+        status:
+          type: string
+          enum: [accepted]
+        operation_key:
+          type: string
+          description: Тот же Idempotency-Key, продублированный для наглядности
+        accepted_at:
+          type: string
+          format: date-time
+    MessageMeta:
+      type: object
+      description: Метаданные письма, тело не входит (api.md §2.2)
+      required: [id, message_id, from, to, subject, is_read, received_at]
+      properties:
+        id:
+          type: integer
+          description: Локальный ключ строки в БД
+        message_id:
+          type: string
+        from:
+          type: string
+          format: email
+        to:
+          type: string
+          format: email
+        subject:
+          type: string
+        is_read:
+          type: boolean
+        received_at:
+          type: string
+          format: date-time
+    MessageFull:
+      allOf:
+        - $ref: '#/components/schemas/MessageMeta'
+        - type: object
+          required: [body]
+          properties:
+            body:
+              type: string
+              description: Тело письма (только в ответе на открытие)
+    FolderResponse:
+      type: object
+      required: [folder, count, messages, next_before]
+      properties:
+        folder:
+          type: string
+          enum: [inbox, sent]
+        count:
+          type: integer
+          description: Всего писем в папке (с учётом удалённых не считается)
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/MessageMeta'
+        next_before:
+          type: string
+          format: date-time
+          nullable: true
+          description: Курсор следующей страницы, null — писем больше нет
+    DeletedMessage:
+      type: object
+      required: [id, status, deleted_at]
+      properties:
+        id:
+          type: integer
+        status:
+          type: string
+          enum: [deleted]
+        deleted_at:
+          type: string
+          format: date-time
+          description: Момент удаления, помнится для идемпотентного повтора
+    DeliveryHistory:
+      type: object
+      required: [items, updating]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DeliveryItem'
+        updating:
+          type: boolean
+          description: |
+            true — брокер отстаёт или недоступен, данные обновляются.
+            Ошибкой не считается.
+    DeliveryItem:
+      type: object
+      required: [message_id, subject, to, statuses, recorded_in_history]
+      properties:
+        message_id:
+          type: string
+        subject:
+          type: string
+        to:
+          type: string
+          format: email
+        statuses:
+          type: array
+          description: Сортировка по accepted.at по убыванию; без событий — не попадает в выдачу
+          items:
+            $ref: '#/components/schemas/DeliveryStatus'
+        recorded_in_history:
+          type: boolean
+          description: Событие учтено Analytics («зафиксировано в истории доставки»)
+    DeliveryStatus:
+      type: object
+      required: [code, label, at]
+      properties:
+        code:
+          type: string
+          enum: [accepted, delivered]
+          description: |
+            message.accepted → accepted, message.delivered → delivered
+            (события Analytics)
+        label:
+          type: string
+          description: 'Человекочитаемая подпись accepted — «принято в доставку», delivered — «доставлено получателю»'
+        at:
+          type: string
+          format: date-time
+    StandStatus:
+      type: object
+      required: [shards, nodes]
+      description: |
+        Карта маршрутов координатора (стадии 1–2 стенда).
+        nodes — состав кольца; новый шард входит в него после
+        переключения (switched/done). Формат nodes и непустого
+        migrating описан в docs/api.md §2.6 (v1.1).
+      properties:
+        shards:
+          type: array
+          items:
+            $ref: '#/components/schemas/Shard'
+        nodes:
+          type: array
+          items:
+            type: string
+          description: Имена узлов кольца в порядке кольца, например [shard1, shard2]
+    Shard:
+      type: object
+      required: [name, master, replica, epoch, degraded, migrating]
+      properties:
+        name:
+          type: string
+        master:
+          type: string
+          description: 'Действующий мастер host:port (по epoch)'
+          example: 127.0.0.1:5433
+        replica:
+          type: string
+          description: 'Действующая реплика host:port (по epoch)'
+          example: 127.0.0.1:5434
+        epoch:
+          type: integer
+          description: Счётчик failover, нечётный epoch — мастер на репличном порту
+        degraded:
+          type: boolean
+          description: Реплика недоступна (оба узла хранения не в паре)
+        migrating:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/MigratingInfo'
+          description: Идёт перенос пользователей этого шарда, иначе null
+    MigratingInfo:
+      type: object
+      required: [to, user_ids, status]
+      properties:
+        to:
+          type: string
+          description: Куда переносят (имя целевого шарда)
+        user_ids:
+          type: array
+          items:
+            type: integer
+          description: Пользователи, чей диапазон сейчас переносится
+        status:
+          type: string
+          enum: [frozen, copying, verifying, switched, done]
+          description: Состояние миграции из карты координатора
+    InboundRequest:
+      type: object
+      required: [from, to, subject, body, raw_size]
+      properties:
+        from:
+          type: string
+          format: email
+        to:
+          type: string
+          format: email
+          pattern: '.+@mail\.example$'
+        subject:
+          type: string
+          maxLength: 8192
+        body:
+          type: string
+          minLength: 1
+          maxLength: 1048576
+        message_id:
+          type: string
+          nullable: true
+          description: Заголовок Message-ID в угловых скобках, до 998 символов; если нет — Mail сгенерирует
+          example: <20261115102030.1.mail.example>
+        raw_size:
+          type: integer
+          minimum: 1
+          maximum: 5242880
+          description: Размер SMTP-сообщения в байтах, не больше 5 МБ
+    InboundResponse:
+      type: object
+      required: [message_id, status]
+      properties:
+        message_id:
+          type: string
+        status:
+          type: string
+          enum: [stored, duplicate]
+          description: stored — сохранено (200), duplicate — дубликат (409)
+    HealthStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
