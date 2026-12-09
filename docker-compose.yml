@@ -1,0 +1,169 @@
+services:
+  shard1-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: mail
+    ports:
+      - "5433:5432"
+    volumes:
+      - shard1-data:/var/lib/postgresql/data
+      - ./services/database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d mail"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  shard2-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: mail
+    ports:
+      - "5434:5432"
+    volumes:
+      - shard2-data:/var/lib/postgresql/data
+      - ./services/database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d mail"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  analytics-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: analytics
+    ports:
+      - "5435:5432"
+    volumes:
+      - analytics-data:/var/lib/postgresql/data
+      - ./services/database/analytics_schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d analytics"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  mail-1:
+    build:
+      context: .
+      dockerfile: services/mail/Dockerfile
+    environment:
+      INSTANCE_ID: mail-1
+      MAIL_DOMAIN: mail.example
+      SHARDS_JSON: '[{"name":"shard1","dsn":"postgresql://postgres:postgres@shard1-db:5432/mail"},{"name":"shard2","dsn":"postgresql://postgres:postgres@shard2-db:5432/mail"}]'
+      BROKER_REDIS_URL: redis://redis:6379/0
+      USERS_FILE: /app/config/users.json
+    volumes:
+      - ./config/users.json:/app/config/users.json:ro
+    depends_on:
+      shard1-db:
+        condition: service_healthy
+      shard2-db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "8001:8000"
+
+  mail-2:
+    build:
+      context: .
+      dockerfile: services/mail/Dockerfile
+    environment:
+      INSTANCE_ID: mail-2
+      MAIL_DOMAIN: mail.example
+      SHARDS_JSON: '[{"name":"shard1","dsn":"postgresql://postgres:postgres@shard1-db:5432/mail"},{"name":"shard2","dsn":"postgresql://postgres:postgres@shard2-db:5432/mail"}]'
+      BROKER_REDIS_URL: redis://redis:6379/0
+      USERS_FILE: /app/config/users.json
+    volumes:
+      - ./config/users.json:/app/config/users.json:ro
+    depends_on:
+      shard1-db:
+        condition: service_healthy
+      shard2-db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "8002:8000"
+
+  analytics:
+    build:
+      context: .
+      dockerfile: services/analytics/Dockerfile
+    environment:
+      ANALYTICS_DATABASE_URL: postgresql://postgres:postgres@analytics-db:5432/analytics
+      BROKER_REDIS_URL: redis://redis:6379/0
+      BROKER_STREAM: mail-events
+      BROKER_GROUP: analytics
+      CONSUMER_NAME: analytics-1
+    depends_on:
+      analytics-db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "8010:8000"
+
+  api-gateway:
+    build:
+      context: .
+      dockerfile: services/api-gateway/Dockerfile
+    environment:
+      MAIL_URLS: http://mail-1:8000,http://mail-2:8000
+      ANALYTICS_URL: http://analytics:8000
+      COORDINATOR_URL: http://coordinator:8090
+      WEB_PUBLIC_DIR: /app/public
+    volumes:
+      - ./services/web-client/public:/app/public:ro
+    depends_on:
+      - mail-1
+      - mail-2
+      - analytics
+    ports:
+      - "8080:8080"
+
+  smtp-gateway:
+    build:
+      context: .
+      dockerfile: services/smtp-gateway/Dockerfile
+    environment:
+      MAIL_URLS: http://mail-1:8000,http://mail-2:8000
+      SMTP_HOST: 0.0.0.0
+      SMTP_PORT: "2525"
+    depends_on:
+      - mail-1
+      - mail-2
+    ports:
+      - "2525:2525"
+
+  web-client:
+    build:
+      context: .
+      dockerfile: services/web-client/Dockerfile
+    depends_on:
+      - api-gateway
+    ports:
+      - "3000:80"
+
+volumes:
+  shard1-data:
+  shard2-data:
+  analytics-data:

@@ -12,8 +12,10 @@ create table if not exists processed_event (
 
 create table if not exists delivery_history (
     message_id          text not null,
-    sender_user_id      bigint not null,
-    recipient_user_id   bigint not null,
+    sender_user_id      bigint,
+    recipient_user_id   bigint,
+    subject             text not null default '',
+    to_addr             text not null default '',
     accepted_at         timestamptz,
     delivered_at        timestamptz,
     primary key (message_id, recipient_user_id)

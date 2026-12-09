@@ -1,21 +1,27 @@
 # SMTP Gateway
 
-Принимает письма по SMTP от заглушки-отправителя и передаёт в Mail по внутреннему контракту `POST /internal/v1/inbound`. Отвечает `250 OK` только после сохранения письма, иначе `451`.
+Принимает SMTP-сообщения (локальная заглушка внешнего отправителя) и передаёт их в Mail через `POST /internal/v1/inbound`.
 
-**Владелец:** ядро почты. Контракт с остальными — в [`docs/api.md`](../../docs/api.md).
+## Запуск
 
-## Статус
+```bash
+docker compose up --build smtp-gateway
+```
 
-Каркас. Каталог создан; реализация — по задачам в `.github/ISSUE_TEMPLATE` и плану работ.
+Локально:
 
-## Что должно появиться
+```bash
+cd services/smtp-gateway
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+export MAIL_URLS=http://localhost:8001,http://localhost:8002
+export SMTP_HOST=0.0.0.0
+export SMTP_PORT=2525
+python -u app/main.py
+```
 
-- [ ] точки входа и конфигурация (переменные — в `.env.example`)
-- [ ] тесты в `tests/` этого каталога
-- [ ] `README` с командами запуска
+## Поведение
 
-## Правила
-
-- Схема базы — только в `services/database/`, не копировать сюда.
-- Изменения контракта — сначала PR в `docs/api.md`.
-- Секреты — только через переменные окружения, в репозиторий не попадают.
+- `200/409` от Mail -> SMTP `250 OK` (дубль по Message-ID не ошибка).
+- `400` от Mail -> SMTP `550`.
+- недоступность Mail -> SMTP `451 Try again later` (письмо не подтверждается как принято).
