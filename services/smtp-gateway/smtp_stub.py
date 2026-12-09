@@ -1,169 +1,91 @@
 from __future__ import annotations
 
-import logging
-import os
-import signal
+import argparse
+import json
+import smtplib
 import sys
-import threading
-from email import policy
-from email.parser import BytesParser
-from pathlib import Path
+from email.message import EmailMessage
+from email.utils import make_msgid
 
-import httpx
-
-# This service lives in a hyphenated directory (services/smtp-gateway), so it
-# is launched as a script. Add the repository root for imports from services.mail.
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from services.mail.core import (  # noqa: E402
-    MAX_RAW,
-    MailError,
-    address,
-    inbound_id,
-    load_users,
-    validate_text,
-)
-
-log = logging.getLogger(__name__)
+from smtp_gateway import serve
 
 
-def parse_message(raw: bytes, sender: str, recipient: str) -> dict:
-    if len(raw) > MAX_RAW:
-        raise MailError("VALIDATION", "Слишком большое SMTP-сообщение")
-    try:
-        message = BytesParser(policy=policy.default).parsebytes(raw)
-        if (
-            message.defects
-            or message.is_multipart()
-            or message.get_content_type() != "text/plain"
-            or message.get_content_disposition() == "attachment"
-        ):
-            raise ValueError("Only text/plain messages without attachments are supported")
-        if len(message.get_all("Message-ID", [])) > 1:
-            raise ValueError("multiple Message-ID headers")
-
-        body = message.get_content()
-        subject = str(message.get("Subject", ""))
-        message_id = str(message["Message-ID"]).strip() if message["Message-ID"] else None
-        sender = address(sender)
-        recipient = address(recipient, local=True)
-        validate_text(subject, body)
-        if message_id:
-            inbound_id(message_id, sender, recipient, subject, body)
-
-        return {
-            "from": sender,
-            "to": recipient,
-            "subject": subject,
-            "body": body,
-            "message_id": message_id,
-            "raw_size": len(raw),
-        }
-    except MailError:
-        raise
-    except Exception as exc:
-        raise MailError(
-            "VALIDATION", "Поддерживаются только корректные текстовые письма"
-        ) from exc
-
-
-class Gateway:
-    def __init__(self, urls=None, recipients=None, client=None):
-        configured_urls = urls if urls is not None else os.getenv(
-            "MAIL_URLS", "http://127.0.0.1:8081"
-        ).split(",")
-        self.urls = [url.strip().rstrip("/") for url in configured_urls if url.strip()]
-        if not self.urls:
-            raise RuntimeError("MAIL_URLS должен содержать хотя бы один URL Mail API")
-        self.recipients = (
-            set(recipients)
-            if recipients is not None
-            else set(load_users().values())
-        )
-        self.client = client
-
-    async def handle_RCPT(self, server, session, envelope, address_value, rcpt_options):
-        try:
-            recipient = address(address_value, local=True)
-        except MailError:
-            return "550 5.1.3 Invalid recipient"
-        if recipient not in self.recipients:
-            return "550 5.1.1 Unknown recipient"
-        envelope.rcpt_tos.append(recipient)
-        return "250 2.1.5 OK"
-
-    async def forward(self, client: httpx.AsyncClient, payload: dict) -> str:
-        for url in self.urls:
-            try:
-                response = await client.post(
-                    url + "/internal/v1/inbound",
-                    json=payload,
-                    timeout=2.0,
-                )
-                # 409 means the same Message-ID was already stored. SMTP must
-                # acknowledge it to stop the sender retrying the same message.
-                if response.status_code in (200, 409):
-                    return "250 2.0.0 OK"
-                if response.status_code == 400:
-                    return "550 5.6.0 Invalid message"
-                log.warning("Mail API %s returned HTTP %s", url, response.status_code)
-            except httpx.RequestError as exc:
-                log.warning("Mail API %s unavailable: %s", url, type(exc).__name__)
-        return "451 4.3.0 Try again later"
+class Sink:
+    """A local SMTP sink. It accepts a message but does not deliver externally."""
 
     async def handle_DATA(self, server, session, envelope):
+        print(
+            json.dumps(
+                {
+                    "simulated": True,
+                    "from": envelope.mail_from,
+                    "to": envelope.rcpt_tos,
+                    "raw_size": len(envelope.original_content),
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        return "250 2.0.0 OK (local stub, not external delivery)"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="SMTP stub/test client for Mail")
+    subparsers = parser.add_subparsers(dest="mode", required=True)
+
+    sender = subparsers.add_parser("send", help="send a test message to SMTP Gateway")
+    sender.add_argument("--host", default="127.0.0.1")
+    sender.add_argument("--port", type=int, default=2525)
+    sender.add_argument("--from", dest="sender", default="outside@external.test")
+    sender.add_argument("--to", default="bob@mail.example")
+    sender.add_argument("--subject", default="SMTP test")
+    sender.add_argument("--body", default="Hello from local SMTP stub")
+    message_id_group = sender.add_mutually_exclusive_group()
+    message_id_group.add_argument("--message-id")
+    message_id_group.add_argument("--no-message-id", action="store_true")
+    sender.add_argument("--repeat", type=int, default=1)
+
+    sink = subparsers.add_parser("sink", help="start a local sink on port 2526")
+    sink.add_argument("--host", default="127.0.0.1")
+    sink.add_argument("--port", type=int, default=2526)
+
+    args = parser.parse_args()
+    if args.mode == "sink":
+        serve(Sink(), args.host, args.port)
+        return 0
+
+    if args.repeat < 1:
+        parser.error("--repeat должен быть не меньше 1")
+
+    message = EmailMessage()
+    message["From"] = args.sender
+    message["To"] = args.to
+    message["Subject"] = args.subject
+    if not args.no_message_id:
+        message["Message-ID"] = args.message_id or make_msgid(domain="external.test")
+    message.set_content(args.body)
+
+    print("Message-ID:", message.get("Message-ID", "(absent)"), flush=True)
+    raw = message.as_bytes()
+    for attempt in range(args.repeat):
         try:
-            payloads = [
-                parse_message(envelope.original_content, envelope.mail_from, recipient)
-                for recipient in dict.fromkeys(envelope.rcpt_tos)
-            ]
-        except MailError:
-            return "550 5.6.0 Invalid message"
-        if not payloads:
-            return "554 5.5.1 No recipients"
-
-        async def send_all(client: httpx.AsyncClient) -> str:
-            results = [await self.forward(client, payload) for payload in payloads]
-            if any(result.startswith("451") for result in results):
-                return "451 4.3.0 Try again later"
-            if any(result.startswith("550") for result in results):
-                return "550 5.6.0 Invalid message"
-            return "250 2.0.0 OK"
-
-        if self.client is not None:
-            return await send_all(self.client)
-        async with httpx.AsyncClient() as client:
-            return await send_all(client)
-
-
-def serve(handler, host: str, port: int) -> None:
-    from aiosmtpd.controller import Controller
-
-    stop = threading.Event()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: stop.set())
-
-    controller = Controller(
-        handler,
-        hostname=host,
-        port=port,
-        data_size_limit=MAX_RAW,
-        enable_SMTPUTF8=False,
-    )
-    controller.start()
-    print(f"SMTP Gateway listening on {host}:{port}", flush=True)
-    try:
-        stop.wait()
-    finally:
-        controller.stop()
+            with smtplib.SMTP(args.host, args.port, timeout=15) as smtp:
+                rejected = smtp.sendmail(args.sender, [args.to], raw)
+                if rejected:
+                    print(rejected, file=sys.stderr)
+                    return 1
+            print(f"Attempt {attempt + 1}: accepted by SMTP server")
+        except smtplib.SMTPResponseException as exc:
+            print(f"{exc.smtp_code}: {exc.smtp_error!r}", file=sys.stderr)
+            return 1
+        except smtplib.SMTPException as exc:
+            print(f"SMTP error: {exc}", file=sys.stderr)
+            return 1
+        except OSError as exc:
+            print(f"SMTP connection failed: {exc}", file=sys.stderr)
+            return 1
+    return 0
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    serve(
-        Gateway(),
-        os.getenv("SMTP_HOST", "127.0.0.1"),
-        int(os.getenv("SMTP_PORT", "2525")),
-    )
+    sys.exit(main())
