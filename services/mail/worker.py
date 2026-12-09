@@ -9,9 +9,7 @@ from .core import MailError
 from .service import deliver
 
 log = logging.getLogger(__name__)
-LEASE_SECONDS = 10
 HEARTBEAT_SECONDS = 3
-MAX_ATTEMPTS = 5
 OWNED = (
     "sender_user_id=%s AND id=%s AND status='in_progress' "
     "AND locked_by=%s AND lease_until>clock_timestamp()"
@@ -32,50 +30,21 @@ class Worker:
         route = self.router.route(sender_user_id, write=True)
         with self.router.tx(route, (sender_user_id,), write=True) as cur:
             cur.execute(
-                """UPDATE delivery_job
-                      SET status='in_progress',
-                          locked_by=%s,
-                          lease_until=clock_timestamp() + interval '10 seconds',
-                          attempts=attempts + 1
-                    WHERE sender_user_id=%s
-                      AND id IN (
-                          SELECT id
-                            FROM delivery_job
-                           WHERE sender_user_id=%s
-                             AND (
-                                  (status='pending' AND
-                                   (lease_until IS NULL OR lease_until<=clock_timestamp()))
-                                  OR
-                                  (status='in_progress' AND
-                                   lease_until<=clock_timestamp())
-                             )
-                           ORDER BY created_at, id
-                           LIMIT %s
-                           FOR UPDATE SKIP LOCKED
-                      )
-                    RETURNING *""",
-                (self.owner, sender_user_id, sender_user_id, limit),
+                "SELECT * FROM take_jobs(%s::text, %s::int, %s::bigint)",
+                (self.owner, limit, sender_user_id),
             )
             return cur.fetchall()
 
     def heartbeat(self, sender_user_id: int, ids: set[int]) -> set[int]:
         if not ids:
             return set()
-        # Heartbeat is lease housekeeping. It must still work while the
-        # coordinator marks this user MIGRATING, otherwise the migration
-        # coordinator can be left waiting on an unreleased in_progress row.
-        route = self.router.route(sender_user_id, write=False)
-        with self.router.tx(route, users=(), write=True) as cur:
+        # Do not extend leases for a frozen sender: migration must drain them.
+        # If the recipient alone is frozen, failure() releases the source lease.
+        route = self.router.route(sender_user_id, write=True)
+        with self.router.tx(route, (sender_user_id,), write=True) as cur:
             cur.execute(
-                """UPDATE delivery_job
-                      SET lease_until=clock_timestamp() + interval '10 seconds'
-                    WHERE sender_user_id=%s
-                      AND id=ANY(%s)
-                      AND status='in_progress'
-                      AND locked_by=%s
-                      AND lease_until>clock_timestamp()
-                    RETURNING id""",
-                (sender_user_id, list(ids), self.owner),
+                "SELECT id FROM heartbeat_jobs(%s::text, %s::bigint[]) AS renewed(id)",
+                (self.owner, sorted(ids)),
             )
             return {row["id"] for row in cur.fetchall()}
 
@@ -117,56 +86,36 @@ class Worker:
 
     def finish(self, cur, job: dict) -> None:
         cur.execute(
-            """UPDATE delivery_job
-                  SET status='done', locked_by=NULL, lease_until=NULL, last_error=NULL
-                WHERE """
-            + OWNED,
-            self._args(job),
+            "SELECT complete_job(%s::text, %s::bigint) AS completed",
+            (self.owner, job["id"]),
         )
-        if cur.rowcount != 1:
+        if not cur.fetchone()["completed"]:
             raise LostLease()
 
     def failure(self, job: dict, exc: Exception) -> None:
         sender_user_id = job["sender_user_id"]
         migrating = isinstance(exc, MailError) and exc.code == "MIGRATING"
-
-        # A migrating user cannot be routed for a normal write. Releasing its
-        # lease is housekeeping on the known source shard, so route the user
-        # without the write gate and transact without a user-route assertion.
+        # Lease release is housekeeping, allowed on the source during freeze.
         route = self.router.route(sender_user_id, write=False)
-        error_code = getattr(exc, "code", type(exc).__name__)
+        error_code = str(getattr(exc, "code", type(exc).__name__))
         with self.router.tx(route, users=(), write=True) as cur:
+            if migrating:
+                cur.execute(
+                    "SELECT release_job(%s::text, %s::bigint) AS released",
+                    (self.owner, job["id"]),
+                )
+                if not cur.fetchone()["released"]:
+                    log.info("lease already lost: sender_user_id=%s job=%s", sender_user_id, job["id"])
+                return
+
             cur.execute(
-                """UPDATE delivery_job
-                      SET status=CASE
-                              WHEN NOT %s AND attempts >= %s THEN 'failed'
-                              ELSE 'pending'
-                          END,
-                          attempts=CASE
-                              WHEN %s THEN greatest(attempts-1, 0)
-                              ELSE attempts
-                          END,
-                          lease_until=CASE
-                              WHEN NOT %s AND attempts >= %s THEN NULL
-                              ELSE clock_timestamp() + interval '2 seconds'
-                          END,
-                          locked_by=NULL,
-                          last_error=%s
-                    WHERE """
-                + OWNED
-                + " RETURNING status",
-                (
-                    migrating,
-                    MAX_ATTEMPTS,
-                    migrating,
-                    migrating,
-                    MAX_ATTEMPTS,
-                    str(error_code),
-                    *self._args(job),
-                ),
+                "SELECT fail_job(%s::text, %s::bigint, %s::text) AS status",
+                (self.owner, job["id"], error_code),
             )
-            row = cur.fetchone()
-            if row and row["status"] == "failed":
+            status = cur.fetchone()["status"]
+            if status is None:
+                log.info("lease already lost: sender_user_id=%s job=%s", sender_user_id, job["id"])
+            elif status == "failed":
                 log.error(
                     "delivery permanently failed: sender_user_id=%s job=%s error=%s",
                     sender_user_id,
@@ -253,14 +202,8 @@ class Worker:
                         sender_user_id,
                         job["id"],
                     )
-                    # If we still own an unexpired lease (for example, heartbeat
-                    # observed a migration boundary), release it. OWNED prevents
-                    # touching a job that another worker has already reclaimed.
-                    if not stop.is_set():
-                        try:
-                            self.failure(job, MailError("MIGRATING"))
-                        except Exception:
-                            log.debug("lost lease could not be released", exc_info=True)
+                    # A lost lease is not a MIGRATING error. Do not mutate it;
+                    # an unconfirmed lease will expire and be claimed again.
                 except Exception as exc:
                     if owned():
                         try:
