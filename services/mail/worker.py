@@ -38,10 +38,10 @@ class Worker:
     def heartbeat(self, sender_user_id: int, ids: set[int]) -> set[int]:
         if not ids:
             return set()
-        # Do not extend leases for a frozen sender: migration must drain them.
-        # If the recipient alone is frozen, failure() releases the source lease.
-        route = self.router.route(sender_user_id, write=True)
-        with self.router.tx(route, (sender_user_id,), write=True) as cur:
+        # Lease housekeeping must work on the source shard during MIGRATING.
+        # New claims and message delivery still use the normal write gate.
+        route = self.router.route(sender_user_id, write=False)
+        with self.router.tx(route, users=(), write=True) as cur:
             cur.execute(
                 "SELECT id FROM heartbeat_jobs(%s::text, %s::bigint[]) AS renewed(id)",
                 (self.owner, sorted(ids)),
@@ -202,8 +202,14 @@ class Worker:
                         sender_user_id,
                         job["id"],
                     )
-                    # A lost lease is not a MIGRATING error. Do not mutate it;
-                    # an unconfirmed lease will expire and be claimed again.
+                    # Best-effort release during a migration boundary. The SQL
+                    # function checks the owner, status and unexpired lease,
+                    # so it cannot release a lease already taken by another worker.
+                    if not stop.is_set():
+                        try:
+                            self.failure(job, MailError("MIGRATING"))
+                        except Exception:
+                            log.debug("lost lease could not be released", exc_info=True)
                 except Exception as exc:
                     if owned():
                         try:
