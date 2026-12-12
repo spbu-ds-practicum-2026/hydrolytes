@@ -1,21 +1,14 @@
 # Message Broker
 
-Транспорт событий `message.accepted` / `message.delivered` из outbox шардов в Analytics. Публикация только после коммита транзакции.
+В локальном демо в качестве брокера используется **Redis Streams** (`mail-events`).
 
-**Владелец:** клиент и учёт. Контракт с остальными — в [`docs/api.md`](../../docs/api.md).
+- Mail публикует события outbox в stream (at-least-once).
+- Analytics читает stream через consumer group и ack'ает только после commit.
 
-## Статус
+Запуск брокера в демо:
 
-Каркас. Каталог создан; реализация — по задачам в `.github/ISSUE_TEMPLATE` и плану работ.
+```bash
+docker compose up -d redis
+```
 
-## Что должно появиться
-
-- [ ] точки входа и конфигурация (переменные — в `.env.example`)
-- [ ] тесты в `tests/` этого каталога
-- [ ] `README` с командами запуска
-
-## Правила
-
-- Схема базы — только в `services/database/`, не копировать сюда.
-- Изменения контракта — сначала PR в `docs/api.md`.
-- Секреты — только через переменные окружения, в репозиторий не попадают.
+Для production-стенда можно заменить на Kafka/RabbitMQ, сохранив контракт событий (`event_id`, `event_type`, `payload`) и семантику at-least-once + идемпотентный потребитель.

@@ -1,21 +1,28 @@
 # API Gateway
 
-Публичный HTTP API из `docs/api.md`: маршрутизация запросов к инстансам Mail, возврат кодов `MIGRATING` / `UNAVAILABLE`, отдача истории доставки из Analytics.
+Единая точка входа для Web Client. Проксирует запросы в `Mail-1`/`Mail-2` с переключением на живой инстанс, отдаёт историю доставки из Analytics и карту стенда.
 
-**Владелец:** клиент и учёт. Контракт с остальными — в [`docs/api.md`](../../docs/api.md).
+## Запуск
 
-## Статус
+```bash
+docker compose up --build api-gateway
+```
 
-Каркас. Каталог создан; реализация — по задачам в `.github/ISSUE_TEMPLATE` и плану работ.
+Локально:
 
-## Что должно появиться
+```bash
+cd services/api-gateway
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+export MAIL_URLS=http://localhost:8001,http://localhost:8002
+export ANALYTICS_URL=http://localhost:8010
+export COORDINATOR_URL=http://localhost:8090
+uvicorn app.main:app --host 0.0.0.0 --port 8080
+```
 
-- [ ] точки входа и конфигурация (переменные — в `.env.example`)
-- [ ] тесты в `tests/` этого каталога
-- [ ] `README` с командами запуска
+## Конфигурация (env)
 
-## Правила
-
-- Схема базы — только в `services/database/`, не копировать сюда.
-- Изменения контракта — сначала PR в `docs/api.md`.
-- Секреты — только через переменные окружения, в репозиторий не попадают.
+- `MAIL_URLS` — список URL инстансов Mail через запятую.
+- `ANALYTICS_URL` — URL сервиса Analytics.
+- `COORDINATOR_URL` — URL координатора стенда (`/v1/stand/status`).
+- `WEB_PUBLIC_DIR` — каталог статических файлов web-client (по умолчанию `/app/public`).

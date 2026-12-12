@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Почтовый сервер</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 0; background: #f5f7fb; color: #1f2937; }
+    header { background: #1f4b99; color: white; padding: 14px 20px; display:flex; justify-content:space-between; align-items:center; gap:16px; flex-wrap:wrap; }
+    header h1 { margin: 0; font-size: 20px; }
+    .wrap { max-width: 1200px; margin: 0 auto; padding: 16px; }
+    .layout { display: grid; grid-template-columns: 260px 1fr; gap: 16px; }
+    .card { background: white; border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,.08); padding: 14px; }
+    .nav button, .actions button, .small { cursor: pointer; }
+    .nav button { display:block; width:100%; text-align:left; margin-bottom:8px; padding:10px 12px; border:1px solid #dbe3ef; background:#fff; border-radius:8px; }
+    .nav button.active { background:#e8f0ff; border-color:#8fb0ea; font-weight:bold; }
+    .muted { color:#6b7280; font-size: 13px; }
+    .status { padding:8px 10px; border-radius:8px; margin-bottom:12px; display:none; }
+    .status.ok { display:block; background:#ecfdf5; color:#065f46; border:1px solid #a7f3d0; }
+    .status.err { display:block; background:#fef2f2; color:#991b1b; border:1px solid #fecaca; }
+    .status.warn { display:block; background:#fffbeb; color:#92400e; border:1px solid #fde68a; }
+    table { width:100%; border-collapse: collapse; }
+    th, td { padding: 10px 8px; border-bottom: 1px solid #edf2f7; text-align:left; vertical-align:top; }
+    tr:hover { background:#fafcff; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; background:#eef2ff; color:#3730a3; }
+    .pill.read { background:#ecfdf5; color:#166534; }
+    .pill.unread { background:#fff7ed; color:#9a3412; }
+    .pill.degraded { background:#fef2f2; color:#991b1b; }
+    .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    label { display:block; margin: 8px 0 4px; font-size: 14px; }
+    input, textarea, select { width:100%; padding:10px; border:1px solid #d1d5db; border-radius:8px; box-sizing:border-box; font: inherit; }
+    textarea { min-height: 160px; resize: vertical; }
+    .btn { padding:10px 14px; border:0; border-radius:8px; background:#1f4b99; color:white; }
+    .btn.secondary { background:#e5e7eb; color:#111827; }
+    .btn.danger { background:#b91c1c; }
+    .btn:disabled { opacity:.6; cursor:not-allowed; }
+    .message-view { white-space: pre-wrap; }
+    .meta { display:grid; grid-template-columns: 140px 1fr; gap:6px 10px; margin-bottom:12px; }
+    .meta .k { color:#6b7280; }
+    .topbar-right { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    .topbar-right select { width:auto; min-width: 220px; }
+    .hidden { display:none !important; }
+    @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Почтовый сервер</h1>
+    <div class="topbar-right">
+      <span id="degradedBadge" class="pill degraded hidden">Деградированный режим</span>
+      <label for="userSelect" style="margin:0; font-size:13px; color:#dbeafe;">Пользователь:</label>
+      <select id="userSelect"></select>
+    </div>
+  </header>
+  <div class="wrap">
+    <div id="status" class="status"></div>
+    <div class="layout">
+      <div class="card nav">
+        <button id="nav-inbox" class="active" onclick="showFolder('inbox')">Входящие <span id="count-inbox" class="muted"></span></button>
+        <button id="nav-sent" onclick="showFolder('sent')">Отправленные <span id="count-sent" class="muted"></span></button>
+        <button id="nav-compose" onclick="showCompose()">Написать письмо</button>
+        <button id="nav-history" onclick="showHistory()">История доставки</button>
+        <hr style="border:none;border-top:1px solid #edf2f7; margin:12px 0;" />
+        <div class="muted">Домен: <code>mail.example</code></div>
+        <div class="muted" style="margin-top:8px;">Статус стенда: <span id="standState">проверка…</span></div>
+      </div>
+
+      <div class="card">
+        <div id="view-folder">
+          <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+            <h2 id="folderTitle" style="margin:0;">Входящие</h2>
+            <button class="btn secondary" onclick="refreshCurrent()">Обновить</button>
+          </div>
+          <table>
+            <thead><tr><th>От</th><th>Кому</th><th>Тема</th><th>Дата</th><th>Статус</th></tr></thead>
+            <tbody id="messagesBody"><tr><td colspan="5" class="muted">Загрузка…</td></tr></tbody>
+          </table>
+        </div>
+
+        <div id="view-message" class="hidden">
+          <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+            <h2 style="margin:0;">Письмо</h2>
+            <div class="row">
+              <button class="btn secondary" onclick="backToFolder()">Назад</button>
+              <button class="btn danger" id="deleteBtn" onclick="deleteCurrent()">Удалить</button>
+            </div>
+          </div>
+          <div class="meta">
+            <div class="k">From</div><div id="m-from"></div>
+            <div class="k">To</div><div id="m-to"></div>
+            <div class="k">Subject</div><div id="m-subject"></div>
+            <div class="k">Message-ID</div><div id="m-mid"></div>
+            <div class="k">Дата</div><div id="m-date"></div>
+            <div class="k">Прочитано</div><div id="m-read"></div>
+          </div>
+          <hr style="border:none;border-top:1px solid #edf2f7; margin:12px 0;" />
+          <div id="m-body" class="message-view"></div>
+        </div>
+
+        <div id="view-compose" class="hidden">
+          <h2 style="margin-top:0;">Новое письмо</h2>
+          <form id="composeForm" onsubmit="sendMessage(event)">
+            <label>Кому</label>
+            <input id="c-to" placeholder="user@mail.example" required />
+            <label>Тема</label>
+            <input id="c-subject" placeholder="Тема" />
+            <label>Текст</label>
+            <textarea id="c-body" placeholder="Текст письма" required></textarea>
+            <div class="row" style="margin-top:12px;">
+              <button class="btn" type="submit" id="sendBtn">Отправить</button>
+              <span class="muted">Повтор отправки того же запроса не создаст дубликат.</span>
+            </div>
+          </form>
+        </div>
+
+        <div id="view-history" class="hidden">
+          <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+            <h2 style="margin:0;">История доставки</h2>
+            <button class="btn secondary" onclick="loadHistory()">Обновить</button>
+          </div>
+          <div id="historyUpdating" class="status warn hidden">Данные обновляются (брокер или сервис аналитики временно недоступен).</div>
+          <table>
+            <thead><tr><th>Письмо</th><th>Кому</th><th>Статусы</th><th>Зафиксировано в истории доставки</th></tr></thead>
+            <tbody id="historyBody"><tr><td colspan="4" class="muted">Загрузка…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+const API = '';
+let currentFolder = 'inbox';
+let currentMessageId = null;
+let users = [];
+
+function $(id){ return document.getElementById(id); }
+function currentUserId(){ return $('userSelect').value; }
+function showStatus(kind, text){
+  const el = $('status');
+  el.className = 'status ' + (kind||'');
+  el.textContent = text || '';
+  if (!text) el.style.display = 'none';
+}
+function escapeHtml(s){
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtDate(s){
+  if (!s) return '';
+  try { return new Date(s).toLocaleString('ru-RU'); } catch { return s; }
+}
+
+async function api(path, opts={}){
+  const headers = Object.assign({
+    'X-User-Id': currentUserId(),
+    'Content-Type': 'application/json'
+  }, opts.headers || {});
+  const res = await fetch(API + path, Object.assign({}, opts, { headers }));
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = {raw:text}; }
+  if (!res.ok) {
+    const err = (data && data.error) || {code:'INTERNAL', message:'Ошибка запроса'};
+    const e = new Error(err.message || 'Ошибка');
+    e.code = err.code; e.status = res.status; e.retry_after_ms = err.retry_after_ms; e.payload = data;
+    throw e;
+  }
+  return data;
+}
+
+async function loadUsers(){
+  try {
+    const res = await fetch('users.json');
+    users = await res.json();
+  } catch {
+    users = [{id:1,email:'alice@mail.example'},{id:2,email:'bob@mail.example'}];
+  }
+  const sel = $('userSelect');
+  sel.innerHTML = users.map(u => `<option value="${u.id}">${escapeHtml(u.email)} (id=${u.id})</option>`).join('');
+  sel.onchange = () => { showStatus('', ''); refreshCurrent(); loadStandStatus(); };
+}
+
+function setNav(active){
+  ['inbox','sent','compose','history'].forEach(n => {
+    const el = $('nav-'+n);
+    if (el) el.classList.toggle('active', n === active);
+  });
+}
+function showView(name){
+  ['folder','message','compose','history'].forEach(v => $('view-'+v).classList.toggle('hidden', v !== name));
+}
+
+async function showFolder(folder){
+  currentFolder = folder;
+  setNav(folder);
+  showView('folder');
+  $('folderTitle').textContent = folder === 'inbox' ? 'Входящие' : 'Отправленные';
+  await loadFolder(folder);
+}
+
+async function loadFolder(folder){
+  showStatus('', '');
+  $('messagesBody').innerHTML = '<tr><td colspan="5" class="muted">Загрузка…</td></tr>';
+  try {
+    const data = await api(`/v1/folders/${folder}?limit=50`);
+    $('count-' + folder).textContent = `(${data.count ?? 0})`;
+    const items = data.messages || [];
+    if (!items.length) {
+      $('messagesBody').innerHTML = '<tr><td colspan="5" class="muted">Писем нет.</td></tr>';
+      return;
+    }
+    $('messagesBody').innerHTML = items.map(m => `
+      <tr onclick="openMessage(${m.id})" style="cursor:pointer;">
+        <td>${escapeHtml(m.from)}</td>
+        <td>${escapeHtml(m.to)}</td>
+        <td>${escapeHtml(m.subject || '(без темы)')}</td>
+        <td>${escapeHtml(fmtDate(m.received_at))}</td>
+        <td>${m.is_read ? '<span class="pill read">прочитано</span>' : '<span class="pill unread">не прочитано</span>'}</td>
+      </tr>`).join('');
+  } catch (e) {
+    $('messagesBody').innerHTML = '<tr><td colspan="5" class="muted">Не удалось загрузить список.</td></tr>';
+    showError(e);
+  }
+}
+
+async function openMessage(id){
+  showStatus('', '');
+  try {
+    const m = await api(`/v1/messages/${id}`);
+    currentMessageId = m.id;
+    $('m-from').textContent = m.from || '';
+    $('m-to').textContent = m.to || '';
+    $('m-subject').textContent = m.subject || '(без темы)';
+    $('m-mid').textContent = m.message_id || '';
+    $('m-date').textContent = fmtDate(m.received_at);
+    $('m-read').innerHTML = m.is_read ? '<span class="pill read">прочитано</span>' : '<span class="pill unread">не прочитано</span>';
+    $('m-body').textContent = m.body || '';
+    showView('message');
+  } catch (e) {
+    if (e.code === 'NOT_FOUND') showStatus('err', 'Письмо не найдено.');
+    else showError(e);
+  }
+}
+
+function backToFolder(){ showFolder(currentFolder); }
+
+async function deleteCurrent(){
+  if (!currentMessageId) return;
+  if (!confirm('Удалить письмо безвозвратно? Это действие нельзя отменить.')) return;
+  $('deleteBtn').disabled = true;
+  try {
+    await api(`/v1/messages/${currentMessageId}`, { method: 'DELETE' });
+    showStatus('ok', 'Письмо удалено безвозвратно.');
+    currentMessageId = null;
+    await showFolder(currentFolder);
+  } catch (e) {
+    if (e.code === 'NOT_FOUND') {
+      showStatus('warn', 'Письмо уже удалено или не найдено.');
+      await showFolder(currentFolder);
+    } else {
+      showError(e);
+    }
+  } finally {
+    $('deleteBtn').disabled = false;
+  }
+}
+
+function showCompose(){
+  setNav('compose');
+  showView('compose');
+  showStatus('', '');
+}
+
+async function sendMessage(ev){
+  ev.preventDefault();
+  showStatus('', '');
+  const btn = $('sendBtn');
+  btn.disabled = true;
+  const payload = {
+    to: $('c-to').value.trim(),
+    subject: $('c-subject').value,
+    body: $('c-body').value
+  };
+  const key = (crypto.randomUUID ? crypto.randomUUID() : ('k-' + Math.random().toString(16).slice(2) + Date.now()));
+  try {
+    const res = await api('/v1/messages', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': key },
+      body: JSON.stringify(payload)
+    });
+    showStatus('ok', `Письмо принято в доставку (${res.message_id}).`);
+    $('composeForm').reset();
+    await showFolder('sent');
+  } catch (e) {
+    showError(e);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function showHistory(){
+  setNav('history');
+  showView('history');
+  await loadHistory();
+}
+
+async function loadHistory(){
+  $('historyBody').innerHTML = '<tr><td colspan="4" class="muted">Загрузка…</td></tr>';
+  $('historyUpdating').classList.add('hidden');
+  try {
+    const data = await api('/v1/delivery-history');
+    if (data.updating) $('historyUpdating').classList.remove('hidden');
+    const items = data.items || [];
+    if (!items.length) {
+      $('historyBody').innerHTML = '<tr><td colspan="4" class="muted">Пока нет записей о доставке.</td></tr>';
+      return;
+    }
+    $('historyBody').innerHTML = items.map(it => {
+      const statuses = (it.statuses||[]).map(s => `<div><span class="pill">${escapeHtml(s.label)}</span> <span class="muted">${escapeHtml(fmtDate(s.at))}</span></div>`).join('');
+      return `<tr>
+        <td><div>${escapeHtml(it.subject || '(без темы)')}</div><div class="muted">${escapeHtml(it.message_id)}</div></td>
+        <td>${escapeHtml(it.to || '')}</td>
+        <td>${statuses || '<span class="muted">нет данных</span>'}</td>
+        <td>${it.recorded_in_history ? '<span class="pill read">да</span>' : '<span class="pill unread">нет</span>'}</td>
+      </tr>`;
+    }).join('');
+  } catch (e) {
+    $('historyBody').innerHTML = '<tr><td colspan="4" class="muted">Не удалось загрузить историю.</td></tr>';
+    showError(e);
+  }
+}
+
+function showError(e){
+  const code = e.code || 'INTERNAL';
+  let msg = e.message || 'Ошибка';
+  if (code === 'MIGRATING') msg = 'Раздел обновляется (MIGRATING). Повторите через несколько секунд.';
+  if (code === 'UNAVAILABLE') msg = 'Сервис временно недоступен. Попробуйте позже.';
+  showStatus(code === 'MIGRATING' || code === 'UNAVAILABLE' ? 'warn' : 'err', msg);
+}
+
+async function loadStandStatus(){
+  try {
+    const res = await fetch('/v1/stand/status');
+    if (!res.ok) throw new Error();
+    const data = await res.json();
+    const shards = data.shards || [];
+    const degraded = shards.some(s => s.degraded);
+    $('degradedBadge').classList.toggle('hidden', !degraded);
+    if (!shards.length) { $('standState').textContent = 'нет данных'; return; }
+    $('standState').textContent = shards.map(s => `${s.name}: ${s.degraded ? 'degraded' : 'ok'} (epoch ${s.epoch})`).join('; ');
+  } catch {
+    $('standState').textContent = 'недоступен';
+    $('degradedBadge').classList.add('hidden');
+  }
+}
+
+function refreshCurrent(){
+  const active = document.querySelector('.nav button.active');
+  if (!active) return showFolder(currentFolder);
+  if (active.id === 'nav-history') return loadHistory();
+  if (active.id === 'nav-compose') return;
+  return showFolder(currentFolder);
+}
+
+(async function init(){
+  await loadUsers();
+  await showFolder('inbox');
+  await loadStandStatus();
+  setInterval(loadStandStatus, 5000);
+})();
+</script>
+</body>
+</html>
