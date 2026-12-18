@@ -1,39 +1,18 @@
-# Mail (Mail-1 / Mail-2)
+# Mail
 
-Сервис почтовой логики: отправка, папки, чтение, безвозвратное удаление, приём inbound SMTP, идемпотентность операций, запись outbox-событий и worker межшардовой доставки (lease).
+Модульная реализация из main: api.py, core.py, service.py, worker.py, routing.py,
+hashring.py, outbox.py и admin.py. Монолит app/main.py не используется.
 
-## Запуск
-
-Через корневой `docker-compose.yml`:
-
-```bash
-docker compose up --build mail-1 mail-2
-```
-
-Локально (пример, нужен Python 3.12 и доступные PostgreSQL/Redis):
+Сборка из корня (после восстановления пакета main):
 
 ```bash
-cd services/mail
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-export INSTANCE_ID=mail-1
-export MAIL_DOMAIN=mail.example
-export SHARDS_JSON='[{"name":"shard1","dsn":"postgresql://postgres:postgres@localhost:5433/mail"},{"name":"shard2","dsn":"postgresql://postgres:postgres@localhost:5434/mail"}]'
-export BROKER_REDIS_URL=redis://localhost:6379/0
-export USERS_FILE=../../config/users.json
-uvicorn app.main:app --host 0.0.0.0 --port 8001
+docker compose up --build -d mail-1 mail-2
 ```
 
-## Конфигурация (env)
+В контейнере запускается `uvicorn services.mail.api:app --host 0.0.0.0 --port 8000`.
+API с хоста доступен на 8001 и 8002. Worker и Outbox Relay запускаются вместе
+с API (BACKGROUND_WORKERS=1).
 
-- `INSTANCE_ID` — идентификатор инстанса (`mail-1`/`mail-2`), используется в lease.
-- `SHARDS_JSON` — список шардов Mail DB (`name`, `dsn`).
-- `BROKER_REDIS_URL` — Redis (broker/outbox transport).
-- `USERS_FILE` — JSON со списком пользователей для автосоздания на home-шарде.
-- `COORDINATOR_URL` / `STAND_STATE_FILE` — источник карты маршрутов/`migrating`.
-
-## Эндпоинты
-
-- Публичные (проксируются API Gateway): `POST /v1/messages`, `GET /v1/folders/{folder}`, `GET /v1/messages/{id}`, `DELETE /v1/messages/{id}`.
-- Внутренний: `POST /internal/v1/inbound` (SMTP Gateway -> Mail).
-- `GET /health`.
+Переменные: ROUTE_SOURCE (полный URL карты), DB_DSN_BASE (параметры подключения),
+USERS_FILE (реестр), MAIL_INSTANCE, BACKGROUND_WORKERS, AMQP_URL, EVENT_QUEUE.
+См. корневой README. Для отдельного хост-стенда задайте его собственные адреса.

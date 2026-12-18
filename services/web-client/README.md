@@ -8,10 +8,10 @@
 
 ```bash
 docker compose up --build
-# открыть http://localhost:8080 (через API Gateway) или http://localhost:3000
+# открыть http://localhost:8081 (через API Gateway) или http://localhost:3000
 ```
 
-Локально без сборки можно открыть `services/web-client/public/index.html` через любой static server, но API должен быть доступен на том же origin (`/v1/*`).
+При сборке users.json копируется из config/users.json. Локально без сборки сначала скопируйте config/users.json в public/users.json, затем можно открыть `services/web-client/public/index.html` через любой static server, но API должен быть доступен на том же origin (`/v1/*`).
 
 ## Особенности
 

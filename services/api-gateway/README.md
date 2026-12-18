@@ -17,7 +17,7 @@ pip install -r requirements.txt
 export MAIL_URLS=http://localhost:8001,http://localhost:8002
 export ANALYTICS_URL=http://localhost:8010
 export COORDINATOR_URL=http://localhost:8090
-uvicorn app.main:app --host 0.0.0.0 --port 8080
+uvicorn app.main:app --host 0.0.0.0 --port 8081
 ```
 
 ## Конфигурация (env)

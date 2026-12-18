@@ -11,7 +11,7 @@ MAIL_URLS = [u.strip() for u in os.environ.get("MAIL_URLS", "http://mail-1:8000,
 ANALYTICS_URL = os.environ.get("ANALYTICS_URL", "http://analytics:8000")
 COORDINATOR_URL = os.environ.get("COORDINATOR_URL", "http://coordinator:8090")
 
-_client = httpx.AsyncClient(timeout=10.0)
+_client = httpx.AsyncClient(timeout=10.0, trust_env=False)
 
 def err(code: str, message: str, status: int, retry_after_ms: int | None = None):
     body = {"error": {"code": code, "message": message}}
@@ -119,3 +119,8 @@ if not _os.path.isdir(_public):
 if _os.path.isdir(_public):
     app.mount("/", StaticFiles(directory=_public, html=True), name="static")
 
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8081)

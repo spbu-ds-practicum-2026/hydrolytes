@@ -20,6 +20,7 @@ HTTP-карта:
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -290,13 +291,51 @@ def start_map_server(port: int) -> None:
     print(f"HTTP-карта: http://0.0.0.0:{port}/v1/stand/status")
 
 
+def compose_map(cfg: dict) -> str:
+    """Separate demo: no replicas/promote, check masters over container DNS."""
+    shards = []
+    for shard in cfg["shards"]:
+        host = shard["host"]
+        port = int(shard.get("master_port", 5432))
+        try:
+            with socket.create_connection((host, port), timeout=1):
+                available = True
+        except OSError:
+            available = False
+        shards.append({
+            "name": shard["name"],
+            "master": f"{host}:{port}",
+            "replica": None,
+            "epoch": 0,
+            "degraded": True,
+            "migrating": None,
+            "available": available,
+        })
+    return json.dumps({"shards": shards, "nodes": [s["name"] for s in shards]})
+
+
+def run_compose(cfg: dict) -> int:
+    _MAP["json"] = compose_map(cfg)
+    start_map_server(int(cfg.get("http_port", 8090)))
+    try:
+        while True:
+            time.sleep(cfg.get("check_interval", 2))
+            _MAP["json"] = compose_map(cfg)
+    except KeyboardInterrupt:
+        return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
+    ap.add_argument("--compose", action="store_true", help="Isolated Compose demo, no automatic promote")
     args = ap.parse_args()
 
     with open(args.config, encoding="utf-8") as f:
         cfg = json.load(f)
+
+    if args.compose:
+        return run_compose(cfg)
 
     state = load_state(cfg["state_file"])
     for shard in cfg["shards"]:

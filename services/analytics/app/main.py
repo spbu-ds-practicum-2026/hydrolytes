@@ -108,7 +108,7 @@ def process_event(event_id: str, event_type: str, payload: dict):
             conn.rollback()
             raise
 
-def consumer_loop():
+def redis_consumer_loop():
     import redis
     while True:
         try:
@@ -159,11 +159,77 @@ def consumer_loop():
             _state["last_error"] = str(e)
             time.sleep(2.0)
 
+def normalize_amqp_event(payload: dict):
+    """Map main Mail service event envelope to Analytics' existing DB contract."""
+    event_id = payload.get("eventId") or payload.get("event_id")
+    event_type = payload.get("type") or payload.get("event_type")
+    data = dict(payload.get("payload") or payload)
+    if not event_id or event_type not in {"message.accepted", "message.delivered"}:
+        raise ValueError("Unknown event")
+    if not data.get("message_id") or data.get("recipient_user_id") is None:
+        raise ValueError("Missing message identity")
+    if data.get("at"):
+        field = "accepted_at" if event_type == "message.accepted" else "delivered_at"
+        data.setdefault(field, data["at"])
+    return event_id, event_type, data
+
+
+def rabbit_consumer_loop():
+    import pika
+    while True:
+        connection = None
+        try:
+            params = pika.URLParameters(os.environ["AMQP_URL"])
+            params.socket_timeout = 4
+            params.blocked_connection_timeout = 5
+            connection = pika.BlockingConnection(params)
+            channel = connection.channel()
+            queue = os.environ.get("EVENT_QUEUE", "mail.events")
+            channel.queue_declare(queue=queue, durable=True)
+            channel.basic_qos(prefetch_count=1)
+            _state.update(updating=False, last_error=None)
+            for method, _, body in channel.consume(queue, inactivity_timeout=2):
+                if method is None:
+                    _state["last_ok"] = now_iso()
+                    continue
+                try:
+                    event = normalize_amqp_event(json.loads(body))
+                except (ValueError, TypeError, AttributeError):
+                    # Keep malformed events out of the processing retry loop.
+                    channel.basic_reject(method.delivery_tag, requeue=False)
+                    continue
+                # If DB processing fails, close the connection; RabbitMQ requeues
+                # unacknowledged messages. ACK only after commit (or a duplicate).
+                process_event(*event)
+                channel.basic_ack(method.delivery_tag)
+                _state["last_ok"] = now_iso()
+        except Exception as exc:
+            _state.update(updating=True, last_error=str(exc))
+        finally:
+            if connection is not None and connection.is_open:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+        time.sleep(2)
+
+
+def consumer_loop():
+    if os.environ.get("AMQP_URL"):
+        rabbit_consumer_loop()
+    else:
+        redis_consumer_loop()
+
+
 @app.on_event("startup")
 def startup():
     ensure_schema()
     t = threading.Thread(target=consumer_loop, daemon=True)
     t.start()
+
+@app.get("/")
+def root():
+    return {"status": "ok"}
 
 @app.get("/health")
 def health():

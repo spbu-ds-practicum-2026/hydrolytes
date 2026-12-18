@@ -1,0 +1,8 @@
+{
+  "http_port": 8090,
+  "check_interval": 2,
+  "shards": [
+    {"name": "shard1", "host": "shard1", "master_port": 5432},
+    {"name": "shard2", "host": "shard2", "master_port": 5432}
+  ]
+}

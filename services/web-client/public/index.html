@@ -140,7 +140,7 @@ function showStatus(kind, text){
   const el = $('status');
   el.className = 'status ' + (kind||'');
   el.textContent = text || '';
-  if (!text) el.style.display = 'none';
+  el.style.display = text ? 'block' : 'none';
 }
 function escapeHtml(s){
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -168,16 +168,38 @@ async function api(path, opts={}){
   return data;
 }
 
+function normalizeUsers(data){
+  if (!data || typeof data !== 'object') throw new Error('Неверный users.json');
+  const entries = Array.isArray(data)
+    ? data.map(u => [u && u.id, u])
+    : Object.entries(data);
+  const result = entries.map(([id, u]) => {
+    const email = typeof u === 'string' ? u : u && (u.email || u.name);
+    if (!/^\d+$/.test(String(id)) || typeof email !== 'string' || !email.trim())
+      throw new Error('Неверная запись пользователя');
+    return {id: String(id), email};
+  });
+  if (!result.length) throw new Error('Список пользователей пуст');
+  return result;
+}
+
 async function loadUsers(){
-  try {
-    const res = await fetch('users.json');
-    users = await res.json();
-  } catch {
-    users = [{id:1,email:'alice@mail.example'},{id:2,email:'bob@mail.example'}];
-  }
   const sel = $('userSelect');
-  sel.innerHTML = users.map(u => `<option value="${u.id}">${escapeHtml(u.email)} (id=${u.id})</option>`).join('');
-  sel.onchange = () => { showStatus('', ''); refreshCurrent(); loadStandStatus(); };
+  try {
+    const res = await fetch('users.json', {cache: 'no-store'});
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    users = normalizeUsers(await res.json());
+    sel.innerHTML = users.map(u => `<option value="${escapeHtml(u.id)}">${escapeHtml(u.email)} (id=${escapeHtml(u.id)})</option>`).join('');
+    sel.disabled = false;
+    sel.onchange = () => { showStatus('', ''); refreshCurrent(); loadStandStatus(); };
+    return true;
+  } catch (e) {
+    users = [];
+    sel.innerHTML = '<option value="">Пользователи недоступны</option>';
+    sel.disabled = true;
+    showStatus('err', 'Не удалось загрузить users.json. Проверьте конфигурацию и обновите страницу.');
+    return false;
+  }
 }
 
 function setNav(active){
@@ -363,8 +385,7 @@ function refreshCurrent(){
 }
 
 (async function init(){
-  await loadUsers();
-  await showFolder('inbox');
+  if (await loadUsers()) await showFolder('inbox');
   await loadStandStatus();
   setInterval(loadStandStatus, 5000);
 })();
