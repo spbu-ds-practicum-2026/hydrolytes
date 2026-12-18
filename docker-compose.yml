@@ -1,0 +1,193 @@
+# Isolated development/demo stand; the Windows/replication stand is separate.
+x-shard: &shard
+  image: postgres:16
+  environment:
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: postgres
+    POSTGRES_DB: postgres
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d postgres"]
+    interval: 3s
+    timeout: 3s
+    retries: 20
+
+x-mail: &mail
+  build:
+    context: .
+    dockerfile: services/mail/Dockerfile
+  environment: &mail-env
+    ROUTE_SOURCE: http://coordinator:8090/v1/stand/status
+    COORDINATOR_URL: http://coordinator:8090
+    DB_DSN_BASE: "dbname=postgres user=postgres password=postgres"
+    SHARDS_JSON: '[{"name":"shard1","dsn":"postgresql://postgres:postgres@shard1:5432/postgres"},{"name":"shard2","dsn":"postgresql://postgres:postgres@shard2:5432/postgres"}]'
+    USERS_FILE: /app/config/users.json
+    AMQP_URL: amqp://mail:mail-demo@rabbitmq:5672/%2F
+    EVENT_QUEUE: mail.events
+    BACKGROUND_WORKERS: "1"
+  depends_on:
+    coordinator:
+      condition: service_healthy
+    rabbitmq:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+    interval: 5s
+    timeout: 3s
+    retries: 15
+
+services:
+  shard1:
+    <<: *shard
+    ports: ["127.0.0.1:7432:5432"]
+    volumes:
+      - shard1-data:/var/lib/postgresql/data
+      - ./services/database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./scripts/compose-seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+      - ./config/users.json:/docker-entrypoint-initdb.d/users.json:ro
+
+  shard2:
+    <<: *shard
+    ports: ["127.0.0.1:6432:5432"]
+    volumes:
+      - shard2-data:/var/lib/postgresql/data
+      - ./services/database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./scripts/compose-seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+      - ./config/users.json:/docker-entrypoint-initdb.d/users.json:ro
+
+  rabbitmq:
+    image: rabbitmq:3.13
+    environment:
+      RABBITMQ_DEFAULT_USER: mail
+      RABBITMQ_DEFAULT_PASS: mail-demo
+    volumes:
+      - rabbit-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  coordinator:
+    image: python:3.11-slim
+    working_dir: /app
+    volumes:
+      - ./services/coordinator:/app/coordinator:ro
+    command: ["python", "-u", "-m", "coordinator.coordinator", "--config", "/app/coordinator/compose-stand.json", "--compose"]
+    ports: ["127.0.0.1:8090:8090"]
+    depends_on:
+      shard1:
+        condition: service_healthy
+      shard2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; assert len(json.load(urllib.request.urlopen('http://127.0.0.1:8090/v1/stand/status',timeout=2))['shards']) == 2"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  mail-1:
+    <<: *mail
+    environment:
+      <<: *mail-env
+      MAIL_INSTANCE: mail-1
+      INSTANCE_ID: mail-1
+    ports: ["127.0.0.1:8001:8000"]
+
+  mail-2:
+    <<: *mail
+    environment:
+      <<: *mail-env
+      MAIL_INSTANCE: mail-2
+      INSTANCE_ID: mail-2
+    ports: ["127.0.0.1:8002:8000"]
+
+  analytics-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: analytics
+    ports: ["127.0.0.1:5435:5432"]
+    volumes:
+      - analytics-data:/var/lib/postgresql/data
+      - ./services/database/analytics_schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d analytics"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  analytics:
+    build:
+      context: .
+      dockerfile: services/analytics/Dockerfile
+    environment:
+      ANALYTICS_DATABASE_URL: postgresql://postgres:postgres@analytics-db:5432/analytics
+      AMQP_URL: amqp://mail:mail-demo@rabbitmq:5672/%2F
+      EVENT_QUEUE: mail.events
+    ports: ["127.0.0.1:8010:8000"]
+    depends_on:
+      analytics-db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  smtp-gateway:
+    build:
+      context: ${SMTP_CONTEXT:-.}
+      dockerfile: ${SMTP_DOCKERFILE:-services/smtp-gateway/Dockerfile}
+    environment:
+      MAIL_URLS: http://mail-1:8000,http://mail-2:8000
+      SMTP_HOST: 0.0.0.0
+      SMTP_PORT: "2525"
+    ports: ["127.0.0.1:2525:2525"]
+    depends_on:
+      mail-1:
+        condition: service_healthy
+      mail-2:
+        condition: service_healthy
+
+  api-gateway:
+    build:
+      context: .
+      dockerfile: services/api-gateway/Dockerfile
+    ports: ["127.0.0.1:8081:8081"]
+    environment:
+      MAIL_URLS: http://mail-1:8000,http://mail-2:8000
+      ANALYTICS_URL: http://analytics:8000
+      COORDINATOR_URL: http://coordinator:8090
+      WEB_PUBLIC_DIR: /app/public
+    depends_on:
+      coordinator:
+        condition: service_healthy
+      mail-1:
+        condition: service_healthy
+      mail-2:
+        condition: service_healthy
+      analytics:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  web-client:
+    build:
+      context: .
+      dockerfile: services/web-client/Dockerfile
+    ports: ["127.0.0.1:3000:80"]
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+
+volumes:
+  shard1-data:
+  shard2-data:
+  analytics-data:
+  rabbit-data:

@@ -1,21 +1,18 @@
-# Mail-1 / Mail-2
+# Mail
 
-Отправка, приём, папки, чтение, удаление, ключи операций. Worker межшардовой доставки с арендой заданий. Два инстанса с lease-handover.
+Модульная реализация из main: api.py, core.py, service.py, worker.py, routing.py,
+hashring.py, outbox.py и admin.py. Монолит app/main.py не используется.
 
-**Владелец:** ядро почты. Контракт с остальными — в [`docs/api.md`](../../docs/api.md).
+Сборка из корня (после восстановления пакета main):
 
-## Статус
+```bash
+docker compose up --build -d mail-1 mail-2
+```
 
-Каркас. Каталог создан; реализация — по задачам в `.github/ISSUE_TEMPLATE` и плану работ.
+В контейнере запускается `uvicorn services.mail.api:app --host 0.0.0.0 --port 8000`.
+API с хоста доступен на 8001 и 8002. Worker и Outbox Relay запускаются вместе
+с API (BACKGROUND_WORKERS=1).
 
-## Что должно появиться
-
-- [ ] точки входа и конфигурация (переменные — в `.env.example`)
-- [ ] тесты в `tests/` этого каталога
-- [ ] `README` с командами запуска
-
-## Правила
-
-- Схема базы — только в `services/database/`, не копировать сюда.
-- Изменения контракта — сначала PR в `docs/api.md`.
-- Секреты — только через переменные окружения, в репозиторий не попадают.
+Переменные: ROUTE_SOURCE (полный URL карты), DB_DSN_BASE (параметры подключения),
+USERS_FILE (реестр), MAIL_INSTANCE, BACKGROUND_WORKERS, AMQP_URL, EVENT_QUEUE.
+См. корневой README. Для отдельного хост-стенда задайте его собственные адреса.
