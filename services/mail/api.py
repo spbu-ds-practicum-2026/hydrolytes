@@ -15,7 +15,7 @@ from starlette.exceptions import HTTPException
 
 from .core import MailError
 from .service import Mail
-
+# python -m uvicorn services.mail.api:app --host 127.0.0.1 --port 8082
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s %(message)s",

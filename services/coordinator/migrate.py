@@ -42,7 +42,8 @@ from coordinator import effective_roles, pg_bindir  # noqa: E402
 from hashring import HashRing                      # noqa: E402
 
 # Колонки и таблицы, которые переносятся (порядок — от родителей к детям).
-# identity=True → нужен OVERRIDING SYSTEM VALUE (id задаём сами).
+# identity=True → в таблице есть identity-id; копируем его с OVERRIDING
+# SYSTEM VALUE только для mail_user (см. PRESERVE_ID).
 TABLES = [
     ("mail_user", True, ["id", "email", "created_at"]),
     ("message", True, ["id", "message_id", "owner_id", "folder", "is_read",
@@ -55,6 +56,14 @@ TABLES = [
     ("outbox", True, ["id", "event_id", "event_type", "payload", "published",
                       "created_at"]),
 ]
+
+# id переносим только у mail_user: он смысловой (1, 2, 3 … — API и демо-сценарии
+# оперируют именно им). У message/delivery_job/outbox id — локальная
+# последовательность КАЖДОГО шарда; перенос id с OVERRIDING SYSTEM VALUE
+# давал коллизию между шардами (id=1 есть и на shard1, и на shard2), а
+# `on conflict do nothing` молча отбрасывал конфликтную строку — сверка
+# теряла письма/задания. Для этих таблиц id назначает цель (см. copy_table).
+PRESERVE_ID = {"mail_user"}
 
 # События outbox, принадлежащие пользователям диапазона:
 #   delivered:<message_id>:<recipient_user_id>  → третий сегмент
@@ -165,24 +174,37 @@ def collect_users(cfg: dict, state: dict) -> dict:
 
 def plan_moves(cfg: dict, users: dict, target: str) -> list:
     """Кого переносим: старый владелец (где физически лежит) != новый шард
-    по новому кольцу (старые узлы + target). Ключ — str(user_id), как в ТР."""
+    по новому кольцу (старые узлы + target). Ключ — str(user_id), как в ТР.
+
+    Реестр mail_user сеется на КАЖДЫЙ шард (seed-users.ps1), поэтому один
+    uid встречается у нескольких шардов: без дедупликации он «переезжал» бы
+    по разу с каждого шарда, и сверка (ШАГ 4) сравнивала бы накопленную
+    цель с частичным источником — расхождение по построению. from считаем
+    по СТАРОМУ кольцу: именно там, по маршрутизации mail, лежат данные.
+    """
     old_names = [s["name"] for s in cfg["shards"]]
     if target in old_names:
         raise SystemExit(f"шард {target} уже в конфиге — брать нечего")
-    ring = HashRing(old_names)
-    ring.add_node(target)                       # этап 1: динамическое кольцо
-    moves = []
+    ring_old = HashRing(old_names)      # как роутит mail до миграции
+    ring_new = HashRing(old_names)
+    ring_new.add_node(target)                       # этап 1: динамическое кольцо
+    moves, seen = [], set()
     for shard_name, us in users.items():
         for uid, email in us:
-            new = ring.get(str(uid))
-            if new != shard_name:
+            if uid in seen:
+                continue
+            seen.add(uid)
+            old_home = ring_old.get(str(uid))
+            new = ring_new.get(str(uid))
+            if new != old_home:
                 moves.append({"user_id": uid, "email": email,
-                              "from": shard_name, "to": new})
+                              "from": old_home, "to": new})
     return moves
 
 
 def print_plan(moves: list, users: dict) -> None:
-    total = sum(len(v) for v in users.values())
+    # реестр дублируется на всех шардах — «всего» считаем по уникальным uid
+    total = len({uid for us in users.values() for uid, _ in us})
     print(f"Всего пользователей: {total}; переезжает: {len(moves)}")
     print(f"{'user_id':>8}  {'email':<32} {'откуда':<8} -> куда")
     for m in moves:
@@ -228,15 +250,20 @@ def fetch_rows(port: int, sql: str, cfg: dict) -> list:
     return json.loads(out) if out else []
 
 
-def copy_table(table: str, identity: bool, cols: list,
+def copy_table(table: str, cols: list,
                src_port: int, dst_port: int, select_sql: str, cfg: dict) -> int:
     rows = fetch_rows(src_port, select_sql, cfg)
     if not rows:
         return 0
-    override = "overriding system value " if identity else ""
-    col_list = ", ".join(cols)
+    if table in PRESERVE_ID:
+        override = "overriding system value "
+        use_cols = cols
+    else:
+        override = ""                           # id не копируем — см. PRESERVE_ID
+        use_cols = [c for c in cols if c != "id"]
+    col_list = ", ".join(use_cols)
     body = ",\n".join(
-        "(" + ", ".join(sql_lit(r.get(c)) for c in cols) + ")" for r in rows
+        "(" + ", ".join(sql_lit(r.get(c)) for c in use_cols) + ")" for r in rows
     )
     sql = (f"insert into {table} ({col_list}) {override}values\n{body}\n"
            f"on conflict do nothing;")
@@ -244,9 +271,36 @@ def copy_table(table: str, identity: bool, cols: list,
     return len(rows)
 
 
+def purge_target_range(cfg: dict, mig: dict) -> None:
+    """Убрать с ЦЕЛИ строки переносимого диапазона перед копированием.
+
+    Для message/delivery_job/outbox id назначает цель, поэтому
+    `on conflict do nothing` не защищает от повторов: resume или повторный
+    apply продублировал бы уже скопированное. Строки диапазона на цели —
+    всегда производная от источника (копия его пересоздаст), чистим их
+    перед каждой копией: повтор становится безопасным в любом состоянии.
+    """
+    moves = mig["moves"]
+    target_port = int(mig["target_master_port"])
+    uids = sorted({m["user_id"] for m in moves})
+    if not uids:
+        return
+    a = arr(uids)
+    sql = "\n".join([
+        "delete from outbox where " + OUTBOX_PRED.format(arr=a) + ";",
+        f"delete from delivery_job where sender_user_id = any({a});",
+        f"delete from operation_key where user_id = any({a});",
+        f"delete from message where owner_id = any({a});",
+        f"delete from mail_user where id = any({a});",
+    ])
+    exec_script(target_port, sql, cfg)
+    print(f"  цель очищена от строк диапазона ({len(uids)} польз.) — копия будет свежей")
+
+
 def do_copy(cfg: dict, state: dict, mig: dict) -> None:
     moves = mig["moves"]
     target_port = int(mig["target_master_port"])
+    purge_target_range(cfg, mig)
     for shard in cfg["shards"]:
         name = shard["name"]
         uids = [m["user_id"] for m in moves if m["from"] == name]
@@ -264,10 +318,29 @@ def do_copy(cfg: dict, state: dict, mig: dict) -> None:
         }
         print(f"  копия {name}(:{m_port}) -> {mig['target']}(:{target_port}), "
               f"пользователей: {len(uids)}")
-        for table, identity, cols in TABLES:
-            n = copy_table(table, identity, cols, m_port, target_port,
+        for table, _identity, cols in TABLES:
+            n = copy_table(table, cols, m_port, target_port,
                            selects[table], cfg)
             print(f"    {table:<14} строк: {n}")
+
+
+def bump_target_sequences(cfg: dict, mig: dict) -> None:
+    """Выставить последовательности цели в max(id) сразу после копирования.
+
+    mail_user копируется с явными id — sequence не двигается сам; без setval
+    первая же новая запись на цели упёрлась бы в duplicate key (PK conflict
+    со скопированным id). Для остальных identity-таблиц — страховка
+    (вставленные явно строки не всегда двигают sequence до max(id)).
+    """
+    target_port = int(mig["target_master_port"])
+    for table, identity, _cols in TABLES:
+        if not identity:
+            continue                             # у operation_key нет identity-id
+        q(target_port,
+          f"select setval(pg_get_serial_sequence('{table}','id'), "
+          f"greatest(coalesce((select max(id) from {table}), 1), 1))",
+          cfg)
+    print("  последовательности цели выставлены в max(id)")
 
 
 # ------------------------------------------------------- шаг 4: сверка
@@ -434,6 +507,7 @@ def main() -> int:
         save_migration(cfg, mig)
         print("ШАГ 3: копия (ON CONFLICT DO NOTHING — повтор безопасен)")
         do_copy(cfg, state, mig)
+        bump_target_sequences(cfg, mig)
 
         mig["status"] = "verifying"
         save_migration(cfg, mig)

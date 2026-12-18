@@ -10,7 +10,7 @@
     и других устройств, которым недоступен файл stand_state.json.
 
 Запуск:
-    python3 coordinator.py --config stand.json
+    python .\coordinator.py --config "D:\vs\spbu\Dispersed_calcs\hydrolytes\services\database\deploy\stand.json"  
 
 HTTP-карта:
     порт берётся из stand.json ("http_port", по умолчанию 8090),
@@ -135,11 +135,12 @@ def return_old_master(shard: dict, cfg: dict, m_port: int, r_port: int, r_dir: s
     if not script or not r_dir or not os.path.isfile(script):
         print("  return_script/master_datadir не заданы — возврат вручную")
         return False
+    pg_bin = cfg.get("pg_bin", "D:\\Postgre\\bin")
     inner = (
         f"& '{script}' -NewMasterPort {m_port} -OldNodePort {r_port} "
         f"-OldNodeDir '{r_dir}' "
         f"-SlotName '{cfg.get('return_slot', 'replica_1')}' "
-        f"-BinDir '{cfg.get('pg_bin', 'D:\\Postgre\\bin')}' -EnableSync *>&1"
+        f"-BinDir '{pg_bin}' -EnableSync *>&1"
     )
     cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
            "-Command",
