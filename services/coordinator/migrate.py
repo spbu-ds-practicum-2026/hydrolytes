@@ -359,6 +359,11 @@ def do_verify(cfg: dict, state: dict, mig: dict) -> bool:
     moves = mig["moves"]
     target_port = int(mig["target_master_port"])
     ok = True
+    # outbox считаем в агреге (см. ниже): событие живёт на ОДНОЙ шарде,
+    # поэтому сумма источников считает каждое ровно один раз.
+    all_uids = sorted({m["user_id"] for m in moves})
+    a_all = arr(all_uids)
+    src_outbox = 0
     for shard in cfg["shards"]:
         name = shard["name"]
         uids = [m["user_id"] for m in moves if m["from"] == name]
@@ -381,9 +386,6 @@ def do_verify(cfg: dict, state: dict, mig: dict) -> bool:
             ("задания доставки",
              f"select sender_user_id, count(*) from delivery_job where sender_user_id = any({a}) group by sender_user_id",
              f"select sender_user_id, count(*) from delivery_job where sender_user_id = any({a}) group by sender_user_id"),
-            ("outbox-события",
-             f"select 1, count(*) from outbox where " + OUTBOX_PRED.format(arr=a),
-             f"select 1, count(*) from outbox where " + OUTBOX_PRED.format(arr=a)),
         ]
         for label, sql_src, sql_dst in checks:
             src = _pairs(q(m_port, sql_src, cfg))
@@ -395,6 +397,26 @@ def do_verify(cfg: dict, state: dict, mig: dict) -> bool:
                 print(f"  {name}: {label} — РАСХОЖДЕНИЕ")
                 print(f"    источник: {src}")
                 print(f"    цель:     {dst}")
+        src_outbox += int(q(m_port,
+                            "select count(*) from outbox where "
+                            + OUTBOX_PRED.format(arr=a_all), cfg))
+    # outbox: поштучное сравнение «своя шарда vs цель» даёт ложное
+    # расхождение на кросс-шардовых письмах: accepted-событие живёт у
+    # отправителя (shard1), pred матчит его по его строке, а на цели у
+    # получателя уже есть inbox-копия с тем же message_id — pred {1,2}
+    # срабатывает и там (carol->alice: 16 против 15 при верных данных).
+    # Сравниваем сумму по источникам с целью: каждое событие лежит на
+    # одном источнике и копируется на цель ровно один раз.
+    dst_outbox = int(q(target_port,
+                       "select count(*) from outbox where "
+                       + OUTBOX_PRED.format(arr=a_all), cfg))
+    if src_outbox == dst_outbox:
+        print(f"  outbox-события (сумма источников vs цель) — совпало ({src_outbox} шт)")
+    else:
+        ok = False
+        print("  outbox-события (сумма источников vs цель) — РАСХОЖДЕНИЕ")
+        print(f"    источник: {src_outbox}")
+        print(f"    цель:     {dst_outbox}")
     return ok
 
 
