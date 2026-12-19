@@ -12,7 +12,9 @@ create table if not exists processed_event (
 
 create table if not exists delivery_history (
     message_id          text not null,
-    sender_user_id      bigint not null,
+    -- null у внешнего SMTP-отправителя: локального id у него нет
+    -- (событие шлётся с sender_user_id=None — см. mail/service.py)
+    sender_user_id      bigint,
     recipient_user_id   bigint not null,
     accepted_at         timestamptz,
     delivered_at        timestamptz,

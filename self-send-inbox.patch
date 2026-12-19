@@ -1,0 +1,130 @@
+From f2d0876b57394f9b9d7b0807d40e699f90daa7f9 Mon Sep 17 00:00:00 2001
+From: Alexey <500000vasa100@mail.ru>
+Date: Sat, 19 Dec 2026 06:19:47 +0000
+Subject: [PATCH] =?UTF-8?q?fix(mail):=20=D0=BF=D0=B8=D1=81=D1=8C=D0=BC?=
+ =?UTF-8?q?=D0=BE=20=D1=81=D0=B0=D0=BC=D0=BE=D0=BC=D1=83=20=D1=81=D0=B5?=
+ =?UTF-8?q?=D0=B1=D0=B5=20=D0=B4=D0=BE=D0=BB=D0=B6=D0=BD=D0=BE=20=D0=BF?=
+ =?UTF-8?q?=D0=BE=D0=BF=D0=B0=D0=B4=D0=B0=D1=82=D1=8C=20=D0=B2=D0=BE=20?=
+ =?UTF-8?q?=C2=AB=D0=92=D1=85=D0=BE=D0=B4=D1=8F=D1=89=D0=B8=D0=B5=C2=BB?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+unique (owner_id, message_id) не учитывало папку: при self-send
+(bob -> bob) inbox-копия конфликтовала с уже вставленной sent-копией,
+ON CONFLICT DO NOTHING молча её пропускал — письмо появлялось только
+в «Отправленных», событие delivered не эмитилось.
+
+- schema.sql: уникальность (owner_id, message_id, folder)
+- insert_message: ON CONFLICT по той же тройке колонок
+- migrations/0002: накат на существующие шарды (свежие — из schema.sql)
+- worker.py: уточнён комментарий идемпотентности доставки
+- README: строка про новую миграцию
+---
+ services/database/README.md                   |  1 +
+ .../0002_message_unique_per_folder.sql        | 29 +++++++++++++++++++
+ services/database/schema.sql                  |  5 ++--
+ services/mail/service.py                      |  2 +-
+ services/mail/worker.py                       |  2 +-
+ 5 files changed, 35 insertions(+), 4 deletions(-)
+ create mode 100644 services/database/migrations/0002_message_unique_per_folder.sql
+
+diff --git a/services/database/README.md b/services/database/README.md
+index 6eae6ce..a5d044a 100644
+--- a/services/database/README.md
++++ b/services/database/README.md
+@@ -10,6 +10,7 @@
+ |---|---|
+ | `schema.sql` | Текущая схема шарда Mail DB: 5 таблиц + 5 функций аренды |
+ | `migrations/0001_init.sql` | Начальная миграция — то же содержимое, что `schema.sql`, но зафиксированное как шаг 1 |
++| `migrations/0002_message_unique_per_folder.sql` | Self-send: уникальность `message` расширена до `(owner_id, message_id, folder)` — письмо самому себе лежит и в sent, и в inbox |
+ | `deploy/` | конфигурация стенда: `docker-compose.yml`, `stand.json`, скрипты подъёма и проверок |
+ | `analytics_schema.sql` | Схема Analytics DB: `processed_event`, `delivery_history` |
+ 
+diff --git a/services/database/migrations/0002_message_unique_per_folder.sql b/services/database/migrations/0002_message_unique_per_folder.sql
+new file mode 100644
+index 0000000..fbb76ac
+--- /dev/null
++++ b/services/database/migrations/0002_message_unique_per_folder.sql
+@@ -0,0 +1,29 @@
++-- =====================================================================
++-- Шаг 2: письмо самому себе (self-send).
++--
++-- Старое ограничение unique (owner_id, message_id) не учитывало папку:
++-- при отправке письма самому себе (bob -> bob) inbox-копия конфликтовала
++-- с уже вставленной sent-копией, ON CONFLICT DO NOTHING молча её
++-- пропускал — письмо не появлялось во «Входящих», событие delivered
++-- не эмитилось (история доставки тоже оставалась неполной).
++--
++-- Новая уникальность — в пределах ящика И папки. Дедуп повторной
++-- доставки (воркер после истечения аренды, повторный inbound) сохраняется:
++-- повтор той же строки (owner_id, message_id, inbox) по-прежнему
++-- конфликтует и не создаёт второй копии.
++--
++-- Свежие стенды получают ограничение из schema.sql; этот файл — для
++-- уже существующих БД. Запуск на МАСТЕРЕ каждого шарда:
++--   psql -h localhost -p 5433 -U postgres -f migrations/0002_message_unique_per_folder.sql
++--   psql -h localhost -p 6433 -U postgres -f migrations/0002_message_unique_per_folder.sql
++-- Реплики накатывать не нужно — схема доедет через репликацию.
++-- =====================================================================
++
++begin;
++
++alter table message drop constraint if exists message_owner_id_message_id_key;
++alter table message drop constraint if exists message_owner_id_message_id_folder_key;
++alter table message add constraint message_owner_id_message_id_folder_key
++    unique (owner_id, message_id, folder);
++
++commit;
+diff --git a/services/database/schema.sql b/services/database/schema.sql
+index 0b10bcf..ae159dd 100644
+--- a/services/database/schema.sql
++++ b/services/database/schema.sql
+@@ -19,7 +19,8 @@ create table if not exists mail_user (
+ 
+ -- Письмо лежит в конкретной папке конкретного ящика.
+ -- Один и тот же Message-ID может существовать у разных получателей,
+--- поэтому уникальность — в пределах ящика (owner_id, message_id).
++-- а письмо самому себе живёт сразу в двух папках (sent и inbox) —
++-- поэтому уникальность в пределах ящика и папки (owner_id, message_id, folder).
+ create table if not exists message (
+     id            bigint generated always as identity primary key,
+     message_id    text not null,                  -- заголовок Message-ID письма
+@@ -33,7 +34,7 @@ create table if not exists message (
+     received_at   timestamptz not null default now(),
+     deleted_at    timestamptz,                    -- безвозвратное удаление: строка удаляется,
+                                                   -- поле оставлено для возможного аудита
+-    unique (owner_id, message_id)
++    unique (owner_id, message_id, folder)
+ );
+ 
+ -- Индекс под список папки: самый частый запрос интерфейса.
+diff --git a/services/mail/service.py b/services/mail/service.py
+index ff9af8a..c4d361b 100644
+--- a/services/mail/service.py
++++ b/services/mail/service.py
+@@ -40,7 +40,7 @@ def insert_message(cur, owner_id: int, folder: str, msg: dict, read: bool = Fals
+                (message_id, owner_id, folder, from_addr, to_addr,
+                 subject, body, is_read, received_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())
+-           ON CONFLICT (owner_id, message_id) DO NOTHING
++           ON CONFLICT (owner_id, message_id, folder) DO NOTHING
+            RETURNING id""",
+         (
+             msg["message_id"],
+diff --git a/services/mail/worker.py b/services/mail/worker.py
+index 8cb315f..0153102 100644
+--- a/services/mail/worker.py
++++ b/services/mail/worker.py
+@@ -152,7 +152,7 @@ class Worker:
+         if not still_owned():
+             raise LostLease()
+ 
+-        # Delivery to the recipient is idempotent by (owner_id, message_id).
++        # Delivery to the recipient is idempotent by (owner_id, message_id, folder).
+         with self.router.tx(target, (recipient_user_id,), write=True) as cur:
+             deliver(cur, msg, sender_user_id, recipient_user_id)
+             if not still_owned():
+-- 
+2.47.3
+
