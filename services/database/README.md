@@ -10,6 +10,7 @@
 |---|---|
 | `schema.sql` | Текущая схема шарда Mail DB: 5 таблиц + 5 функций аренды |
 | `migrations/0001_init.sql` | Начальная миграция — то же содержимое, что `schema.sql`, но зафиксированное как шаг 1 |
+| `migrations/0002_message_unique_per_folder.sql` | Self-send: уникальность `message` расширена до `(owner_id, message_id, folder)` — письмо самому себе лежит и в sent, и в inbox |
 | `deploy/` | конфигурация стенда: `docker-compose.yml`, `stand.json`, скрипты подъёма и проверок |
 | `analytics_schema.sql` | Схема Analytics DB: `processed_event`, `delivery_history` |
 

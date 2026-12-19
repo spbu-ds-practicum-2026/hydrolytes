@@ -19,7 +19,8 @@ create table if not exists mail_user (
 
 -- Письмо лежит в конкретной папке конкретного ящика.
 -- Один и тот же Message-ID может существовать у разных получателей,
--- поэтому уникальность — в пределах ящика (owner_id, message_id).
+-- а письмо самому себе живёт сразу в двух папках (sent и inbox) —
+-- поэтому уникальность в пределах ящика и папки (owner_id, message_id, folder).
 create table if not exists message (
     id            bigint generated always as identity primary key,
     message_id    text not null,                  -- заголовок Message-ID письма
@@ -33,7 +34,7 @@ create table if not exists message (
     received_at   timestamptz not null default now(),
     deleted_at    timestamptz,                    -- безвозвратное удаление: строка удаляется,
                                                   -- поле оставлено для возможного аудита
-    unique (owner_id, message_id)
+    unique (owner_id, message_id, folder)
 );
 
 -- Индекс под список папки: самый частый запрос интерфейса.

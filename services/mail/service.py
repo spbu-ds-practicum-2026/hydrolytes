@@ -40,7 +40,7 @@ def insert_message(cur, owner_id: int, folder: str, msg: dict, read: bool = Fals
                (message_id, owner_id, folder, from_addr, to_addr,
                 subject, body, is_read, received_at)
            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())
-           ON CONFLICT (owner_id, message_id) DO NOTHING
+           ON CONFLICT (owner_id, message_id, folder) DO NOTHING
            RETURNING id""",
         (
             msg["message_id"],
