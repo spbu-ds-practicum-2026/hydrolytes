@@ -58,6 +58,10 @@ def ensure_schema():
             
             cur.execute("alter table delivery_history add column if not exists subject text not null default ''")
             cur.execute("alter table delivery_history add column if not exists to_addr text not null default ''")
+            # ловушка «история замерла после внешнего письма»: init-SQL мог
+            # создать колонку NOT NULL, а внешний SMTP-отправитель не имеет
+            # локального id — вставка падала. Идемпотентно, чинит существующие БД.
+            cur.execute("alter table delivery_history alter column sender_user_id drop not null")
         conn.commit()
 
 def process_event(event_id: str, event_type: str, payload: dict):

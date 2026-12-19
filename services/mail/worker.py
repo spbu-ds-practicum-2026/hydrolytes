@@ -152,7 +152,7 @@ class Worker:
         if not still_owned():
             raise LostLease()
 
-        # Delivery to the recipient is idempotent by (owner_id, message_id).
+        # Delivery to the recipient is idempotent by (owner_id, message_id, folder).
         with self.router.tx(target, (recipient_user_id,), write=True) as cur:
             deliver(cur, msg, sender_user_id, recipient_user_id)
             if not still_owned():
